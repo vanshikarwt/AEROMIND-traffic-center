@@ -1,17 +1,24 @@
+from typing import Optional
 import numpy as np
 import random
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 from app.models.traffic import TrafficLog as TrafficLogModel
 
-def predict_future_linear(x: np.ndarray, y: np.ndarray, future_steps: np.ndarray) -> np.ndarray:
+def predict_future_linear(
+    x: np.ndarray,
+    y: np.ndarray,
+    future_steps: np.ndarray,
+    max_value: Optional[float] = None
+) -> np.ndarray:
     """
     Perform a simple linear regression fit (y = mx + c) over historical data
     and extrapolate to predict future values.
     """
     n = len(x)
-    if n < 2:
-        return np.full(len(future_steps), y[-1] if n > 0 else 20.0)
+    if n < 2 or np.allclose(x, x[0]):
+        baseline = float(y[-1]) if n > 0 else 20.0
+        return np.clip(np.full(len(future_steps), baseline), 0, max_value)
     
     # Fit line
     m, c = np.polyfit(x, y, 1)
@@ -19,8 +26,8 @@ def predict_future_linear(x: np.ndarray, y: np.ndarray, future_steps: np.ndarray
     # Predict future steps
     predictions = m * future_steps + c
     
-    # Clamp below to 0 (cannot have negative traffic counts or densities)
-    return np.clip(predictions, 0, None)
+    # Clamp to [0, max_value] (cannot have negative counts or densities > 100%)
+    return np.clip(predictions, 0, max_value)
 
 def generate_traffic_forecasts(db: Session, intersection_id: int) -> dict:
     """
@@ -53,9 +60,13 @@ def generate_traffic_forecasts(db: Session, intersection_id: int) -> dict:
                 )
             )
             
-    # Extract values into NumPy arrays
+    # Extract values into NumPy arrays (guarding nullable density_percentage)
+    normalized_densities = [
+        float(log.density_percentage) if log.density_percentage is not None else float(log.density) * 100.0
+        for log in logs
+    ]
     counts = np.array([log.vehicle_count for log in logs], dtype=float)
-    densities = np.array([log.density_percentage for log in logs], dtype=float)
+    densities = np.array(normalized_densities, dtype=float)
     times = np.array([log.timestamp.timestamp() for log in logs], dtype=float)
     
     # Convert timestamps to relative minutes from baseline start
@@ -70,15 +81,15 @@ def generate_traffic_forecasts(db: Session, intersection_id: int) -> dict:
     
     # Run linear trend predictions
     predicted_counts = predict_future_linear(relative_minutes, counts, future_mins)
-    predicted_densities = predict_future_linear(relative_minutes, densities, future_mins)
+    predicted_densities = predict_future_linear(relative_minutes, densities, future_mins, max_value=100.0)
     
     # Format historical baseline data points
     historical_points = []
-    for log in logs:
+    for log, density_val in zip(logs, normalized_densities):
         historical_points.append({
             "time": log.timestamp.strftime("%H:%M:%S"),
             "vehicle_count": int(log.vehicle_count),
-            "density": round(float(log.density_percentage), 2),
+            "density": round(density_val, 2),
             "type": "history"
         })
         

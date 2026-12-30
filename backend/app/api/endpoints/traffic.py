@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query, UploadFile, File, Form
+from datetime import datetime, timedelta
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from app.api.auth import get_current_active_operator
@@ -8,18 +9,17 @@ import tempfile
 import shutil
 import cv2
 import os
+import random
 from app.core.database import get_db
 from app.models.traffic import Intersection as IntersectionModel, TrafficLog as TrafficLogModel, NetworkPropagationLog as NetworkPropagationLogModel
 from app.schemas.traffic import (
     Intersection, IntersectionCreate,
-    TrafficLog, TrafficLogCreate,
+    TrafficLog,
     SignalStateResponse, GridTelemetryResponse,
     ForecastAnalyticsResponse
 )
-from app.services.video_processor import run_video_processing
 from app.services.density_engine import calculate_lane_density, estimate_queue_length
 from app.services.signal_intelligence import calculate_priority_score, allocate_green_time
-import random
 
 router = APIRouter()
 
@@ -110,12 +110,23 @@ def process_video(
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid lane_polygon format. Must be JSON list of 4 coordinate pairs.")
         
-    if len(poly_list) != 4:
-        raise HTTPException(status_code=400, detail="The lane_polygon must contain exactly 4 coordinate points.")
+    if (
+        not isinstance(poly_list, list)
+        or len(poly_list) != 4
+        or not all(
+            isinstance(pt, (list, tuple))
+            and len(pt) == 2
+            and all(isinstance(c, (int, float)) for c in pt)
+            for pt in poly_list
+        )
+    ):
+        raise HTTPException(status_code=400, detail="The lane_polygon must contain exactly 4 numeric [x, y] coordinate points.")
         
-    # Save uploaded file to a temporary file
-    temp_dir = tempfile.gettempdir()
-    temp_file_path = os.path.join(temp_dir, file.filename)
+    # Save uploaded file to a unique temporary file (prevents path traversal and race collisions)
+    safe_filename = os.path.basename(file.filename or "upload.mp4")
+    _, file_ext = os.path.splitext(safe_filename)
+    temp_fd, temp_file_path = tempfile.mkstemp(suffix=file_ext or ".mp4")
+    os.close(temp_fd)
     with open(temp_file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
         
@@ -143,7 +154,7 @@ def process_video(
         is_emergency = False
         vehicle_type = "Ambulance"
         
-        filename_lower = file.filename.lower() if file.filename else ""
+        filename_lower = safe_filename.lower()
         if any(kw in filename_lower for kw in ["emergency", "ambulance", "police", "fire"]):
             is_emergency = True
             if "police" in filename_lower:
@@ -178,12 +189,16 @@ def process_video(
             poly_np = np.array(poly_list, dtype=np.int32)
             x_min, y_min = poly_np.min(axis=0)
             x_max, y_max = poly_np.max(axis=0)
-            num_vehicles = np.random.randint(2, 6)
+            num_vehicles = int(np.random.randint(2, 6))
             for _ in range(num_vehicles):
-                w = np.random.randint(30, 70)
-                h = np.random.randint(30, 70)
-                x1 = np.random.randint(max(0, int(x_min) - 10), min(frame_width, int(x_max) - w + 10))
-                y1 = np.random.randint(max(0, int(y_min) - 10), min(frame_height, int(y_max) - h + 10))
+                w = int(np.random.randint(30, 70))
+                h = int(np.random.randint(30, 70))
+                low_x = max(0, int(x_min) - 10)
+                high_x = max(low_x + 1, min(max(1, frame_width - w), int(x_max) - w + 10))
+                low_y = max(0, int(y_min) - 10)
+                high_y = max(low_y + 1, min(max(1, frame_height - h), int(y_max) - h + 10))
+                x1 = int(np.random.randint(low_x, high_x))
+                y1 = int(np.random.randint(low_y, high_y))
                 bounding_boxes.append({"box": [float(x1), float(y1), float(x1 + w), float(y1 + h)]})
 
         if is_emergency:
@@ -267,7 +282,6 @@ def get_signal_state(intersection_id: int, db: Session = Depends(get_db)):
 
     # Check for active emergency overrides
     from app.services.priority_engine import EMERGENCY_OVERRIDES
-    from datetime import datetime, timedelta
 
     override = EMERGENCY_OVERRIDES.get(intersection_id)
     if override:
@@ -306,11 +320,14 @@ def get_signal_state(intersection_id: int, db: Session = Depends(get_db)):
         .order_by(TrafficLogModel.timestamp.desc())\
         .first()
 
-    base_density = latest_log.density_percentage if latest_log else 35.0
+    base_density = (
+        float(latest_log.density_percentage)
+        if latest_log and latest_log.density_percentage is not None
+        else (float(latest_log.density) * 100.0 if latest_log else 35.0)
+    )
     base_count = latest_log.vehicle_count if latest_log else 10
 
     # Fetch active network propagation logs targeting this intersection in the last 5 minutes
-    from datetime import datetime, timedelta
     five_minutes_ago = datetime.utcnow() - timedelta(minutes=5)
     incoming_logs = db.query(NetworkPropagationLogModel).filter(
         NetworkPropagationLogModel.target_intersection_id == intersection_id,
@@ -385,7 +402,6 @@ def get_grid_telemetry(db: Session = Depends(get_db)):
             intersection_status = intersection.status
 
         # Get active network propagation logs targeting this node in the last 5 minutes
-        from datetime import datetime, timedelta
         five_minutes_ago = datetime.utcnow() - timedelta(minutes=5)
         incoming_logs = db.query(NetworkPropagationLogModel).filter(
             NetworkPropagationLogModel.target_intersection_id == node_id,
@@ -399,11 +415,14 @@ def get_grid_telemetry(db: Session = Depends(get_db)):
             .first()
 
         if latest_log:
-            density_percentage = latest_log.density_percentage
+            density_percentage = (
+                float(latest_log.density_percentage)
+                if latest_log.density_percentage is not None
+                else float(latest_log.density) * 100.0
+            )
             vehicle_count = latest_log.vehicle_count
             congestion_level = latest_log.congestion_level
         else:
-            import random
             density_percentage = random.uniform(10.0, 50.0)
             vehicle_count = random.randint(2, 12)
             congestion_level = "Low" if density_percentage < 30.0 else "Medium"
@@ -424,27 +443,25 @@ def get_grid_telemetry(db: Session = Depends(get_db)):
     network_congestion_index = total_density / len(target_ids) if target_ids else 0.0
 
     # Fetch active overrides and corridor paths
-    from app.services.priority_engine import EMERGENCY_OVERRIDES, ACTIVE_CORRIDOR_PATH, ACTIVE_CORRIDOR_TIMESTAMP
-    from datetime import datetime, timedelta
+    import app.services.priority_engine as pe
+    pe.cleanup_expired_overrides(ttl_seconds=60)
     
     active_preemption = None
-    for int_id, override in list(EMERGENCY_OVERRIDES.items()):
-        if datetime.utcnow() - override["timestamp"] < timedelta(seconds=60):
-            # Return details of the first active emergency override we find
-            active_preemption = {
-                "intersection_id": int_id,
-                "vehicle_type": override["vehicle_type"],
-                "lane": override["target_lane"],
-                "timestamp": override["timestamp"]
-            }
-            break
+    for int_id, override in list(pe.EMERGENCY_OVERRIDES.items()):
+        # Return details of the first active emergency override we find
+        active_preemption = {
+            "intersection_id": int_id,
+            "vehicle_type": override["vehicle_type"],
+            "lane": override["target_lane"],
+            "timestamp": override["timestamp"]
+        }
+        break
 
     green_corridor_path = None
-    if ACTIVE_CORRIDOR_PATH and ACTIVE_CORRIDOR_TIMESTAMP:
-        if datetime.utcnow() - ACTIVE_CORRIDOR_TIMESTAMP < timedelta(seconds=60):
-            green_corridor_path = ACTIVE_CORRIDOR_PATH
+    if pe.ACTIVE_CORRIDOR_PATH and pe.ACTIVE_CORRIDOR_TIMESTAMP:
+        if datetime.utcnow() - pe.ACTIVE_CORRIDOR_TIMESTAMP < timedelta(seconds=60):
+            green_corridor_path = pe.ACTIVE_CORRIDOR_PATH
         else:
-            import app.services.priority_engine as pe
             pe.ACTIVE_CORRIDOR_PATH = None
             pe.ACTIVE_CORRIDOR_TIMESTAMP = None
 
@@ -457,7 +474,7 @@ def get_grid_telemetry(db: Session = Depends(get_db)):
 
 
 @router.get("/network/green-corridor", tags=["Network Management"])
-def get_green_corridor_route(
+async def get_green_corridor_route(
     start: int = Query(..., ge=1, le=6), 
     end: int = Query(..., ge=1, le=6),
     current_user: dict = Depends(get_current_active_operator("Traffic Operator"))

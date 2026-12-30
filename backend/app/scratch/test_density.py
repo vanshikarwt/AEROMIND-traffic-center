@@ -2,7 +2,7 @@ import os
 import sys
 
 # Add backend directory to sys.path so we can import from app
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "..", "..", "OneDrive", "Desktop", "intelligent-traffic-system", "backend")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from app.services.density_engine import calculate_lane_density, estimate_queue_length
 from app.core.database import SessionLocal, Base, engine
@@ -97,7 +97,8 @@ def test_api_endpoint():
         intersection_id=intersection_id,
         file=upload_file,
         lane_polygon=lane_polygon_str,
-        db=db
+        db=db,
+        current_user={"username": "operator", "role": "Traffic Operator"}
     )
     
     print(f"Saved DB Log: ID={db_log.id}, vehicle_count={db_log.vehicle_count}, density={db_log.density_percentage}%, congestion={db_log.congestion_level}")
@@ -212,16 +213,17 @@ def test_network_manager():
     telemetry = get_grid_telemetry(db=db)
     print(f"Grid Telemetry Response: {telemetry}")
     assert "network_congestion_index" in telemetry
-    assert len(telemetry["nodes"]) == 5
+    assert len(telemetry["nodes"]) == 6
     for node in telemetry["nodes"]:
         assert "density_percentage" in node
         assert "status" in node
-        assert node["intersection_id"] in (1, 2, 3, 4, 5)
+        assert node["intersection_id"] in (1, 2, 3, 4, 5, 6)
 
     db.close()
 
 
 if __name__ == "__main__":
+    Base.metadata.create_all(bind=engine)
     test_density_calculation()
     test_api_endpoint()
     test_signal_intelligence()

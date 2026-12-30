@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { Radio, RefreshCw, AlertTriangle, ShieldCheck } from "lucide-react";
+import { API_BASE_URL } from "@/lib/config";
 
 interface LaneData {
   lane_name: string;
@@ -11,22 +12,6 @@ interface LaneData {
   historical_traffic: number;
   priority_score: number;
 }
-
-interface SignalStateResponse {
-  intersection_id: number;
-  intersection_name: string;
-  current_green_lane: string;
-  green_time_seconds: number;
-  lanes: LaneData[];
-}
-
-// Map database lane names to short UI labels and directions
-const LANE_MAP: Record<string, { label: string; gridKey: string }> = {
-  "Northbound (L1)": { label: "NORTH BOUND (L1)", gridKey: "north" },
-  "Southbound (L2)": { label: "SOUTH BOUND (L2)", gridKey: "south" },
-  "Eastbound (L3)": { label: "EAST BOUND (L3)", gridKey: "east" },
-  "Westbound (L4)": { label: "WEST BOUND (L4)", gridKey: "west" },
-};
 
 export default function SignalControlCenter() {
   const [activeLane, setActiveLane] = useState<string>("Northbound (L1)");
@@ -41,13 +26,11 @@ export default function SignalControlCenter() {
   const [error, setError] = useState<string | null>(null);
   const [intersectionName, setIntersectionName] = useState<string>("Intersection A (Broadway & 42nd)");
   
-  const timerRef = useRef<NodeJS.Timeout | null>(null);
-
-  const fetchSignalState = async () => {
+  const fetchSignalState = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("http://localhost:8000/api/v1/intersections/1/signal-state");
+      const res = await fetch(`${API_BASE_URL}/api/v1/intersections/1/signal-state`);
       if (!res.ok) {
         throw new Error(`Failed to query signal intelligence: ${res.status}`);
       }
@@ -66,30 +49,30 @@ export default function SignalControlCenter() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   // Initial fetch on mount
   useEffect(() => {
     fetchSignalState();
-  }, []);
+  }, [fetchSignalState]);
 
-  // Interval timer for countdown
+  // Countdown tick paused when loading or errored (prevents 1s retry storms)
   useEffect(() => {
-    timerRef.current = setInterval(() => {
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          // Trigger reload at 0
-          fetchSignalState();
-          return 0;
-        }
-        return prev - 1;
-      });
+    if (loading || error) return;
+
+    const timer = setInterval(() => {
+      setTimeLeft((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
 
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
-  }, []);
+    return () => clearInterval(timer);
+  }, [loading, error]);
+
+  // Trigger refresh when countdown hits 0 (side effect outside state updater)
+  useEffect(() => {
+    if (timeLeft === 0 && !loading && !error) {
+      fetchSignalState();
+    }
+  }, [timeLeft, loading, error, fetchSignalState]);
 
   const getLightState = (laneName: string) => {
     const isActive = activeLane === laneName;
@@ -115,7 +98,7 @@ export default function SignalControlCenter() {
             <Radio className="w-4 h-4 text-emerald-400 animate-pulse" /> Adaptive Signal HUD
           </h2>
           <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-            {intersectionName.toUpperCase()} // ACTIVE CYCLE
+            {intersectionName.toUpperCase()} {"//"} ACTIVE CYCLE
           </p>
         </div>
         <button
@@ -227,7 +210,7 @@ export default function SignalControlCenter() {
 
 interface WidgetProps {
   direction: "NORTH" | "SOUTH" | "EAST" | "WEST";
-  data: LaneData;
+  data?: LaneData;
   lightState: { red: boolean; yellow: boolean; green: boolean };
 }
 
@@ -257,7 +240,7 @@ function LaneLightWidget({ direction, data, lightState }: WidgetProps) {
           className={`w-4 h-4 rounded-full transition-all duration-300 ${
             lightState.green
               ? `bg-emerald-500 border border-emerald-400 shadow-[0_0_12px_rgba(16,185,129,0.8)] ${
-                  data?.priority_score >= 900.0 ? "animate-strobe" : ""
+                  (data?.priority_score ?? 0) >= 900.0 ? "animate-strobe" : ""
                 }`
               : "bg-emerald-950/30 border border-emerald-900/40"
           }`}

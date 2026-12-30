@@ -22,6 +22,10 @@ def run_video_processing(
     """
     logger.info(f"Initiating video processing job for Intersection ID {intersection_id} (mock_mode={mock_mode})")
     
+    if not lane_polygon or len(lane_polygon) < 3:
+        logger.error("Invalid lane_polygon: must contain at least 3 coordinate points. Aborting.")
+        return
+
     with SessionLocal() as db:
         # 1. Verify intersection exists
         intersection = db.query(Intersection).filter(Intersection.id == intersection_id).first()
@@ -46,10 +50,14 @@ def run_video_processing(
                 x_max, y_max = poly_np.max(axis=0)
                 
                 for _ in range(num_vehicles):
-                    w = np.random.randint(30, 70)
-                    h = np.random.randint(30, 70)
-                    x1 = np.random.randint(max(0, x_min - 20), min(640, x_max - w + 20))
-                    y1 = np.random.randint(max(0, y_min - 20), min(480, y_max - h + 20))
+                    w = int(np.random.randint(30, 70))
+                    h = int(np.random.randint(30, 70))
+                    low_x = max(0, int(x_min) - 20)
+                    high_x = max(low_x + 1, min(640 - w, int(x_max) - w + 20))
+                    low_y = max(0, int(y_min) - 20)
+                    high_y = max(low_y + 1, min(480 - h, int(y_max) - h + 20))
+                    x1 = int(np.random.randint(low_x, high_x))
+                    y1 = int(np.random.randint(low_y, high_y))
                     bounding_boxes.append([float(x1), float(y1), float(x1 + w), float(y1 + h)])
                     
                 # Create mock frame
@@ -91,70 +99,73 @@ def run_video_processing(
             return
 
         # 3. Real video processing using YOLOv8
+        fallback_to_mock = False
         try:
             from ultralytics import YOLO
             logger.info("Loading YOLOv8 object detection model...")
             model = YOLO("yolov8n.pt")
         except Exception as e:
             logger.warning(f"Unable to load YOLOv8 model ({e}). Falling back to simulation mode.")
-            db.close()
-            run_video_processing(intersection_id, video_path, lane_polygon, mock_mode=True)
-            return
+            fallback_to_mock = True
 
-        cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-            logger.error(f"Failed to open video file source: {video_path}")
-            return
+        if not fallback_to_mock:
+            cap = cv2.VideoCapture(video_path)
+            if not cap.isOpened():
+                logger.error(f"Failed to open video file source: {video_path}")
+                return
 
-        frame_count = 0
-        logger.info(f"Starting real video capture processing loop for: {video_path}")
-        
-        while cap.isOpened():
-            ret, frame = cap.read()
-            if not ret:
-                break
-                
-            frame_count += 1
+            frame_count = 0
+            logger.info(f"Starting real video capture processing loop for: {video_path}")
             
-            # Run YOLO detector on current frame
-            # COCO classes: 2 = car, 3 = motorcycle, 5 = bus, 7 = truck
-            results = model(frame, verbose=False)
-            
-            bounding_boxes = []
-            for result in results:
-                boxes = result.boxes
-                for box in boxes:
-                    cls = int(box.cls[0])
-                    if cls in [2, 3, 5, 7]:
-                        xyxy = box.xyxy[0].tolist()
-                        bounding_boxes.append(xyxy)
-            
-            # Calculate traffic metrics via our density engine
-            frame_height, frame_width = frame.shape[:2]
-            density_result = calculate_lane_density(
-                frame_width=frame_width,
-                frame_height=frame_height,
-                bounding_boxes=bounding_boxes,
-                lane_polygon=lane_polygon
-            )
-            density_percentage = density_result["density_percentage"]
-            congestion_level = density_result["congestion_level"]
-            verified_count = density_result["vehicle_count_in_lane"]
-            queue_length_pixels = estimate_queue_length(bounding_boxes, lane_polygon)
+            while cap.isOpened():
+                ret, frame = cap.read()
+                if not ret:
+                    break
                     
-            # Commit frame metrics to database
-            log = TrafficLog(
-                intersection_id=intersection_id,
-                vehicle_count=verified_count,
-                density=density_percentage / 100.0,
-                density_percentage=density_percentage,
-                queue_length_pixels=queue_length_pixels,
-                congestion_level=congestion_level
-            )
-            db.add(log)
-            db.commit()
-            
-            logger.debug(f"Frame {frame_count} committed: density={density_percentage:.1f}%, queue={queue_length_pixels:.1f}px")
+                frame_count += 1
+                
+                # Run YOLO detector on current frame
+                # COCO classes: 2 = car, 3 = motorcycle, 5 = bus, 7 = truck
+                results = model(frame, verbose=False)
+                
+                bounding_boxes = []
+                for result in results:
+                    boxes = result.boxes
+                    for box in boxes:
+                        cls = int(box.cls[0])
+                        if cls in [2, 3, 5, 7]:
+                            xyxy = box.xyxy[0].tolist()
+                            bounding_boxes.append(xyxy)
+                
+                # Calculate traffic metrics via our density engine
+                frame_height, frame_width = frame.shape[:2]
+                density_result = calculate_lane_density(
+                    frame_width=frame_width,
+                    frame_height=frame_height,
+                    bounding_boxes=bounding_boxes,
+                    lane_polygon=lane_polygon
+                )
+                density_percentage = density_result["density_percentage"]
+                congestion_level = density_result["congestion_level"]
+                verified_count = density_result["vehicle_count_in_lane"]
+                queue_length_pixels = estimate_queue_length(bounding_boxes, lane_polygon)
+                        
+                # Commit frame metrics to database
+                log = TrafficLog(
+                    intersection_id=intersection_id,
+                    vehicle_count=verified_count,
+                    density=density_percentage / 100.0,
+                    density_percentage=density_percentage,
+                    queue_length_pixels=queue_length_pixels,
+                    congestion_level=congestion_level
+                )
+                db.add(log)
+                db.commit()
+                
+                logger.debug(f"Frame {frame_count} committed: density={density_percentage:.1f}%, queue={queue_length_pixels:.1f}px")
 
-        cap.release()
-        logger.info(f"Real video processing completed. Total frames processed: {frame_count}")
+            cap.release()
+            logger.info(f"Real video processing completed. Total frames processed: {frame_count}")
+            return
+
+    run_video_processing(intersection_id, video_path, lane_polygon, mock_mode=True)

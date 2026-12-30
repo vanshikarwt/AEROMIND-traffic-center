@@ -23,6 +23,13 @@ def calculate_lane_density(
     Returns:
         A dictionary containing: density_percentage, congestion_level, and vehicle_count_in_lane.
     """
+    if not lane_polygon or len(lane_polygon) < 3:
+        return {
+            "density_percentage": 0.0,
+            "congestion_level": "Low",
+            "vehicle_count_in_lane": 0
+        }
+
     # Convert lane_polygon to np.float32 for OpenCV functions
     poly_np = np.array(lane_polygon, dtype=np.float32)
 
@@ -49,19 +56,19 @@ def calculate_lane_density(
         if not coords or len(coords) < 4:
             continue
 
-        x1, y1, x2, y2 = coords[:4]
+        x1, y1, x2, y2 = (float(c) for c in coords[:4])
 
         # Calculate bottom-center coordinate of the vehicle box
         x_center = (x1 + x2) / 2.0
-        y_bottom = y2
+        y_bottom = max(y1, y2)
 
         # Check if the bottom-center point falls inside the lane polygon
         # cv2.pointPolygonTest returns >= 0 if the point is inside or on the contour
         inside = cv2.pointPolygonTest(poly_np, (float(x_center), float(y_bottom)), False)
         if inside >= 0:
             vehicle_count_in_lane += 1
-            width = x2 - x1
-            height = y2 - y1
+            width = abs(x2 - x1)
+            height = abs(y2 - y1)
             total_vehicle_area += (width * height)
 
     if polygon_area > 0:
@@ -100,6 +107,9 @@ def estimate_queue_length(
     Returns:
         Euclidean distance between the highest and lowest y-coordinate vehicles inside the polygon.
     """
+    if not lane_polygon or len(lane_polygon) < 3:
+        return 0.0
+
     poly_np = np.array(lane_polygon, dtype=np.float32)
     vehicles_inside = []
 
@@ -118,9 +128,9 @@ def estimate_queue_length(
         if not coords or len(coords) < 4:
             continue
 
-        x1, y1, x2, y2 = coords[:4]
+        x1, y1, x2, y2 = (float(c) for c in coords[:4])
         x_center = (x1 + x2) / 2.0
-        y_bottom = y2
+        y_bottom = max(y1, y2)
 
         inside = cv2.pointPolygonTest(poly_np, (float(x_center), float(y_bottom)), False)
         if inside >= 0:

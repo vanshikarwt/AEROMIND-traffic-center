@@ -2,7 +2,8 @@
 
 import React, { useState, useEffect } from "react";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
-import { TrendingUp, AlertTriangle, ShieldCheck, RefreshCw, Cpu, Layers } from "lucide-react";
+import { AlertTriangle, RefreshCw, Cpu, Layers } from "lucide-react";
+import { API_BASE_URL } from "@/lib/config";
 
 interface AnalyticsDataPoint {
   time: string;
@@ -28,7 +29,7 @@ export default function AIPredictionDashboard() {
   const fetchForecast = async () => {
     setLoading(true);
     try {
-      const res = await fetch("http://localhost:8000/api/v1/analytics/forecast/1");
+      const res = await fetch(`${API_BASE_URL}/api/v1/analytics/forecast/1`);
       if (!res.ok) {
         throw new Error(`Analytics server responded with status: ${res.status}`);
       }
@@ -121,6 +122,7 @@ export default function AIPredictionDashboard() {
             <h3 className="text-sm font-semibold tracking-wider font-mono text-slate-300 flex items-center gap-2 uppercase">
               <Cpu className="w-4 h-4 text-emerald-400" />
               AI Traffic Forecasting Engine
+              {loading && <RefreshCw className="w-3 h-3 text-emerald-400/70 animate-spin" />}
             </h3>
             <p className="text-[10px] text-slate-500 font-mono mt-0.5">
               INTERSECTION A (BROADWAY) // 60-MIN HISTORICAL & 30-MIN PREDICTIONS
