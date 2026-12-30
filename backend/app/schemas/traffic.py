@@ -24,8 +24,8 @@ class TrafficLogBase(BaseModel):
     intersection_id: int = Field(..., description="ID of the associated intersection")
     vehicle_count: int = Field(..., description="Total count of vehicles in the lane")
     density: float = Field(..., description="Fractional density representation")
-    density_percentage: float = Field(..., description="Calculated density percentage (0-100%)")
-    queue_length_pixels: float = Field(..., description="Euclidean distance representation of the queue in pixels")
+    density_percentage: Optional[float] = Field(default=0.0, description="Calculated density percentage (0-100%)")
+    queue_length_pixels: Optional[float] = Field(default=0.0, description="Euclidean distance representation of the queue in pixels")
     congestion_level: str = Field(..., description="Congestion category: Low, Medium, or Heavy")
 
 class TrafficLogCreate(TrafficLogBase):

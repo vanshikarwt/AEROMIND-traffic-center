@@ -2,6 +2,7 @@
 
 import React, { useState, useRef, DragEvent } from "react";
 import { X, Upload, Film, Loader2, Check, AlertTriangle } from "lucide-react";
+import { API_BASE_URL } from "@/lib/config";
 
 interface VideoUploadModalProps {
   onClose: () => void;
@@ -15,6 +16,7 @@ const INTERSECTIONS = [
   { id: 3, name: "Intersection C (FDR Drive & E 34th)" },
   { id: 4, name: "Intersection D (Madison Ave & 57th)" },
   { id: 5, name: "Intersection E (Lexington & 86th)" },
+  { id: 6, name: "Intersection F (7th Ave & 23rd St)" },
 ];
 
 // Default lane polygon for analysis if none is custom-drawn
@@ -101,7 +103,7 @@ export default function VideoUploadModal({ onClose, onSuccess, token }: VideoUpl
       }
 
       const response = await fetch(
-        `http://localhost:8000/api/v1/intersections/${selectedIntersectionId}/process`,
+        `${API_BASE_URL}/api/v1/intersections/${selectedIntersectionId}/process`,
         {
           method: "POST",
           headers,
@@ -118,7 +120,14 @@ export default function VideoUploadModal({ onClose, onSuccess, token }: VideoUpl
 
       if (!response.ok) {
         const errText = await response.text();
-        throw new Error(errText || `Server responded with status: ${response.status}`);
+        let message = errText || `Server responded with status: ${response.status}`;
+        try {
+          const errJson = JSON.parse(errText);
+          if (errJson?.detail) message = String(errJson.detail);
+        } catch {
+          // keep plain text response
+        }
+        throw new Error(message);
       }
 
       const result = await response.json();

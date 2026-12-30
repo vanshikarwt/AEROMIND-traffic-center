@@ -1,10 +1,26 @@
 import asyncio
-from datetime import datetime
+import heapq
+import threading
+from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
+from app.services.network_manager import NETWORK_GRAPH
 
 # Global dictionary to store emergency overrides
 # Key: intersection_id (int) -> Value: dict with keys "target_lane", "vehicle_type", "timestamp"
 EMERGENCY_OVERRIDES = {}
+
+# Keep strong references to scheduled asyncio tasks so they are not garbage-collected
+_BACKGROUND_TASKS = set()
+
+def cleanup_expired_overrides(ttl_seconds: int = 60):
+    """Remove expired emergency override entries older than ttl_seconds."""
+    now = datetime.utcnow()
+    expired_ids = [
+        int_id for int_id, override in list(EMERGENCY_OVERRIDES.items())
+        if now - override["timestamp"] >= timedelta(seconds=ttl_seconds)
+    ]
+    for int_id in expired_ids:
+        EMERGENCY_OVERRIDES.pop(int_id, None)
 
 def activate_emergency_override(db: Session, intersection_id: int, target_lane: str, vehicle_type: str):
     """
@@ -34,30 +50,12 @@ def activate_emergency_override(db: Session, intersection_id: int, target_lane: 
     return log_entry
 
 def get_edge_weight(source: int, target: int) -> int:
-    graph = {
-        1: [(2, 45), (4, 60)],
-        2: [(3, 45)],
-        3: [(5, 45)],
-        4: [(5, 60), (6, 45)],
-        5: [(6, 45)],
-        6: [(1, 45)]
-    }
-    for neighbor, weight in graph.get(source, []):
+    for neighbor, weight in NETWORK_GRAPH.get(source, []):
         if neighbor == target:
             return weight
     return 45
 
 def find_shortest_path(start: int, end: int):
-    graph = {
-        1: [(2, 45), (4, 60)],
-        2: [(3, 45)],
-        3: [(5, 45)],
-        4: [(5, 60), (6, 45)],
-        5: [(6, 45)],
-        6: [(1, 45)]
-    }
-    
-    import heapq
     queue = [(0, start, [start])]
     visited = set()
     
@@ -70,22 +68,25 @@ def find_shortest_path(start: int, end: int):
         if node == end:
             return path, cost
             
-        for neighbor, weight in graph.get(node, []):
+        for neighbor, weight in NETWORK_GRAPH.get(node, []):
             if neighbor not in visited:
                 heapq.heappush(queue, (cost + weight, neighbor, path + [neighbor]))
                 
     return [], 0
 
-async def trigger_pre_clearance(intersection_id: int):
-    """
-    Force downstream signal to flush out queues by setting target_lane to green.
-    """
+def _apply_pre_clearance(intersection_id: int):
     EMERGENCY_OVERRIDES[intersection_id] = {
-        "target_lane": "Northbound (L1)", # default corridor lane to flush
+        "target_lane": "Northbound (L1)",  # default corridor lane to flush
         "vehicle_type": "Pre-Clearance Corridor",
         "timestamp": datetime.utcnow()
     }
     print(f"[PRE-CLEARANCE] Flushing queues at intersection {intersection_id}")
+
+async def trigger_pre_clearance(intersection_id: int):
+    """
+    Force downstream signal to flush out queues by setting target_lane to green.
+    """
+    _apply_pre_clearance(intersection_id)
 
 async def schedule_pre_clearance(intersection_id: int, delay_seconds: float):
     if delay_seconds > 0:
@@ -116,25 +117,32 @@ def predict_green_corridor_route(current_intersection_id: int, destination_inter
     scheduled = []
     accumulated_time = 0
     
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    
     for i in range(1, len(path)):
         node_id = path[i]
         weight = get_edge_weight(path[i-1], node_id)
         accumulated_time += weight
         
         # Schedule 30 seconds before estimated arrival
-        trigger_delay = accumulated_time - 30
+        trigger_delay = max(0.0, accumulated_time - 30)
         
-        try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                loop.create_task(schedule_pre_clearance(node_id, max(0.0, trigger_delay)))
-        except Exception:
-            pass
+        if running_loop is not None:
+            task = running_loop.create_task(schedule_pre_clearance(node_id, trigger_delay))
+            _BACKGROUND_TASKS.add(task)
+            task.add_done_callback(_BACKGROUND_TASKS.discard)
+        else:
+            timer = threading.Timer(trigger_delay, _apply_pre_clearance, args=(node_id,))
+            timer.daemon = True
+            timer.start()
             
         scheduled.append({
             "intersection_id": node_id,
             "estimated_arrival_seconds": accumulated_time,
-            "pre_clearance_trigger_delay_seconds": max(0.0, trigger_delay)
+            "pre_clearance_trigger_delay_seconds": trigger_delay
         })
         
     return {

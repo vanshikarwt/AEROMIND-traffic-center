@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import VideoUploadModal from "@/components/VideoUploadModal";
 import SignalControlCenter from "@/components/SignalControlCenter";
 import EmergencyControlCenter from "@/components/EmergencyControlCenter";
+import { API_BASE_URL } from "@/lib/config";
 
 const AIPredictionDashboard = dynamic(
   () => import("@/components/AIPredictionDashboard"),
@@ -32,6 +33,13 @@ interface HealthStatus {
   status: string;
   project: string;
   database: string;
+}
+
+interface PreemptionStatus {
+  intersection_id: number;
+  vehicle_type: string;
+  lane: string;
+  timestamp: string;
 }
 
 const radarNodes = [
@@ -91,8 +99,9 @@ export default function CommandCenter() {
   const [lastChecked, setLastChecked] = useState<string>("");
   const [currentTime, setCurrentTime] = useState<string>("");
   const [isUploadModalOpen, setIsUploadModalOpen] = useState<boolean>(false);
-  const [activePreemption, setActivePreemption] = useState<any>(null);
+  const [activePreemption, setActivePreemption] = useState<PreemptionStatus | null>(null);
   const [greenCorridorPath, setGreenCorridorPath] = useState<number[] | null>(null);
+  const [networkCongestionIndex, setNetworkCongestionIndex] = useState<number | null>(null);
   const [isAnalyticsOpen, setIsAnalyticsOpen] = useState<boolean>(true);
 
   // Authentication State
@@ -105,8 +114,13 @@ export default function CommandCenter() {
     const savedToken = localStorage.getItem("auth_token");
     const savedUser = localStorage.getItem("auth_user");
     if (savedToken && savedUser) {
-      setToken(savedToken);
-      setCurrentUser(JSON.parse(savedUser));
+      try {
+        setCurrentUser(JSON.parse(savedUser));
+        setToken(savedToken);
+      } catch {
+        localStorage.removeItem("auth_token");
+        localStorage.removeItem("auth_user");
+      }
     }
   }, []);
 
@@ -128,7 +142,7 @@ export default function CommandCenter() {
     }
 
     try {
-      const res = await fetch("http://localhost:8000/api/v1/auth/login", {
+      const res = await fetch(`${API_BASE_URL}/api/v1/auth/login`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -162,7 +176,7 @@ export default function CommandCenter() {
 
   // Smart City Command Mock Intersection Status Data State
   const [intersectionsState, setIntersectionsState] = useState([
-    { id: 1, name: "Intersection A (Broadway & 42nd)", status: "active", density: "High", speed: "14 mph", count: 84, activeLogs: 256, predicted_incoming_vehicles: 0 },
+    { id: 1, name: "Intersection A (Broadway & 42nd)", status: "active", density: "Heavy", speed: "14 mph", count: 84, activeLogs: 256, predicted_incoming_vehicles: 0 },
     { id: 2, name: "Intersection B (5th Ave & 34th)", status: "active", density: "Medium", speed: "23 mph", count: 48, activeLogs: 198, predicted_incoming_vehicles: 0 },
     { id: 3, name: "Intersection C (FDR Drive & E 34th)", status: "congested", density: "Critical", speed: "4 mph", count: 142, activeLogs: 512, predicted_incoming_vehicles: 0 },
     { id: 4, name: "Intersection D (Madison Ave & 57th)", status: "active", density: "Low", speed: "32 mph", count: 19, activeLogs: 88, predicted_incoming_vehicles: 0 },
@@ -203,7 +217,7 @@ export default function CommandCenter() {
     setError(null);
     try {
       // Attempting to query the FastAPI backend health-check route
-      const res = await fetch("http://localhost:8000/api/v1/health");
+      const res = await fetch(`${API_BASE_URL}/api/v1/health`);
       if (!res.ok) {
         throw new Error(`Gateway response status: ${res.status}`);
       }
@@ -221,7 +235,7 @@ export default function CommandCenter() {
 
   const fetchNetworkTelemetry = async () => {
     try {
-      const res = await fetch("http://localhost:8000/api/v1/network/grid-telemetry");
+      const res = await fetch(`${API_BASE_URL}/api/v1/network/grid-telemetry`);
       if (!res.ok) {
         throw new Error(`Telemetry status: ${res.status}`);
       }
@@ -256,6 +270,9 @@ export default function CommandCenter() {
         );
         setActivePreemption(data.active_preemption);
         setGreenCorridorPath(data.green_corridor_path);
+        if (typeof data.network_congestion_index === "number") {
+          setNetworkCongestionIndex(data.network_congestion_index);
+        }
       }
     } catch (err) {
       console.error("Error fetching network telemetry:", err);
@@ -339,13 +356,13 @@ export default function CommandCenter() {
               <div className="flex items-center gap-1.5">
                 <button
                   onClick={() => loginAsRole("Admin")}
-                  className="px-2 py-0.5 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-slate-700 rounded text-[9px] font-bold text-rose-450 tracking-wider transition-all"
+                  className="px-2 py-0.5 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-slate-700 rounded text-[9px] font-bold text-rose-400 tracking-wider transition-all"
                 >
                   ADMIN
                 </button>
                 <button
                   onClick={() => loginAsRole("Traffic Operator")}
-                  className="px-2 py-0.5 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-slate-700 rounded text-[9px] font-bold text-amber-450 tracking-wider transition-all"
+                  className="px-2 py-0.5 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-slate-700 rounded text-[9px] font-bold text-amber-400 tracking-wider transition-all"
                 >
                   OPERATOR
                 </button>
@@ -356,6 +373,11 @@ export default function CommandCenter() {
                   VIEWER
                 </button>
               </div>
+            )}
+            {authError && (
+              <span className="text-[9px] text-rose-400 font-bold ml-1" title={authError}>
+                AUTH ERR
+              </span>
             )}
           </div>
 
@@ -371,7 +393,7 @@ export default function CommandCenter() {
             className={`px-4 py-2.5 font-bold border rounded-lg transition-all flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98] ${
               isAnalyticsOpen
                 ? "bg-slate-800/80 text-emerald-400 border-emerald-500/30 shadow-[0_0_15px_rgba(16,185,129,0.15)]"
-                : "bg-slate-900/60 text-slate-500 border-slate-800/80 hover:text-slate-355"
+                : "bg-slate-900/60 text-slate-500 border-slate-800/80 hover:text-slate-300"
             }`}
           >
             <span>📊 FORECAST ANALYTICS</span>
@@ -431,7 +453,7 @@ export default function CommandCenter() {
               <div className="grid grid-cols-2 gap-3 text-xs font-mono">
                 <div className="bg-slate-950/60 border border-slate-800/80 p-3 rounded-lg flex flex-col gap-1">
                   <span className="text-slate-500">BACKEND_URL</span>
-                  <span className="text-slate-300 truncate font-semibold">http://localhost:8000</span>
+                  <span className="text-slate-300 truncate font-semibold">{API_BASE_URL}</span>
                 </div>
                 <div className="bg-slate-950/60 border border-slate-800/80 p-3 rounded-lg flex flex-col gap-1">
                   <span className="text-slate-500">API_ENDPOINT</span>
@@ -516,10 +538,24 @@ export default function CommandCenter() {
               <div className="bg-slate-950/40 border border-slate-800/60 p-4 rounded-lg flex flex-col gap-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] font-mono text-slate-500 uppercase">Congestion Index</span>
-                  <AlertTriangle className="w-3.5 h-3.5 text-emerald-500" />
+                  <AlertTriangle className={`w-3.5 h-3.5 ${
+                    (networkCongestionIndex ?? 34) >= 70 ? "text-rose-500" :
+                    (networkCongestionIndex ?? 34) >= 40 ? "text-amber-500" : "text-emerald-500"
+                  }`} />
                 </div>
-                <span className="text-2xl font-bold font-mono text-emerald-400 tracking-tight">34%</span>
-                <span className="text-[10px] text-emerald-400 font-mono font-semibold">Optimal Range</span>
+                <span className={`text-2xl font-bold font-mono tracking-tight ${
+                  (networkCongestionIndex ?? 34) >= 70 ? "text-rose-400" :
+                  (networkCongestionIndex ?? 34) >= 40 ? "text-amber-400" : "text-emerald-400"
+                }`}>
+                  {Math.round(networkCongestionIndex ?? 34)}%
+                </span>
+                <span className={`text-[10px] font-mono font-semibold ${
+                  (networkCongestionIndex ?? 34) >= 70 ? "text-rose-400" :
+                  (networkCongestionIndex ?? 34) >= 40 ? "text-amber-400" : "text-emerald-400"
+                }`}>
+                  {(networkCongestionIndex ?? 34) >= 70 ? "Critical Load" :
+                   (networkCongestionIndex ?? 34) >= 40 ? "Moderate Load" : "Optimal Range"}
+                </span>
               </div>
             </div>
           </div>
@@ -659,7 +695,7 @@ export default function CommandCenter() {
                 return (
                   <div
                     key={nodeInfo.id}
-                    className="absolute flex flex-col items-center z-20"
+                    className="absolute flex flex-col items-center -translate-x-1/2 -translate-y-[5px] z-20"
                     style={{ top: nodeInfo.top, left: nodeInfo.left }}
                   >
                     <span className={`w-2.5 h-2.5 rounded-full ${styles.dotClass}`} />
@@ -743,8 +779,9 @@ export default function CommandCenter() {
                       <span className="text-slate-500 text-[8px] uppercase">Density</span>
                       <span className={`font-bold mt-0.5 ${
                         node.density === "Critical" ? "text-rose-500" :
-                        node.density === "High" ? "text-amber-500" :
-                        node.density === "Medium" ? "text-emerald-400" : "text-slate-400"
+                        node.density === "Heavy" ? "text-orange-400" :
+                        node.density === "Medium" ? "text-amber-400" :
+                        node.density === "Low" ? "text-emerald-400" : "text-slate-400"
                       }`}>{node.density}</span>
                     </div>
                   </div>

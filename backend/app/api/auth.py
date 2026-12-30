@@ -1,12 +1,18 @@
 import hashlib
+import hmac
+import os
 import jwt
 from datetime import datetime, timedelta
+from typing import Optional
 from fastapi import APIRouter, HTTPException, status, Request
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
-SECRET_KEY = "aecb7f3299719eb793ef1ef868bc22a1b92015fa682a2657e23112837eb8971f"
+SECRET_KEY = os.getenv(
+    "JWT_SECRET_KEY",
+    "aecb7f3299719eb793ef1ef868bc22a1b92015fa682a2657e23112837eb8971f"
+)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
@@ -22,7 +28,7 @@ def hash_password(password: str) -> str:
     return key.hex()
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return hash_password(plain_password) == hashed_password
+    return hmac.compare_digest(hash_password(plain_password), hashed_password)
 
 # Pre-seeded users dictionary
 USERS = {
@@ -53,7 +59,7 @@ class TokenResponse(BaseModel):
     username: str
     role: str
 
-def create_access_token(data: dict, expires_delta: timedelta = None):
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     to_encode = data.copy()
     if expires_delta:
         expire = datetime.utcnow() + expires_delta

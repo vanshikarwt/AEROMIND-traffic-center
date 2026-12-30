@@ -182,7 +182,7 @@ The FastAPI backend exposes comprehensive endpoints documented via OpenAPI at `h
 | `POST` | `/api/v1/intersections/{id}/process` | Upload traffic video feed for YOLOv8 inference processing. | **Traffic Operator** |
 | `GET` | `/api/v1/intersections/{id}/signal-state` | Compute dynamic green light timing allocation. | None |
 | `GET` | `/api/v1/network/grid-telemetry` | Fetch active city grid vector telemetry and flow states. | None |
-| `POST` | `/api/v1/network/green-corridor` | Compute shortest path & trigger emergency green corridor preemption. | **Traffic Operator** |
+| `GET` | `/api/v1/network/green-corridor` | Compute shortest path & trigger emergency green corridor preemption. | **Traffic Operator** |
 | `GET` | `/api/v1/analytics/forecast/{id}` | Retrieve 5/15/30-minute predictive congestion analytics. | None |
 
 ---

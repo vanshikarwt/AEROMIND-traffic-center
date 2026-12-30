@@ -4,10 +4,12 @@ import sys
 # Dynamic path resolution to prevent ModuleNotFoundError when run from monorepo root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 from app.core.config import settings
-from app.core.database import Base, engine
+from app.core.database import Base, engine, get_db
 from app.models.traffic import Intersection, TrafficLog, EmergencyPreemptionLog  # Import models to register them
 
 # Create database tables automatically
@@ -42,6 +44,14 @@ try:
             exists.longitude = item["longitude"]
             exists.status = item["status"]
     db.commit()
+    if settings.DATABASE_URL.startswith("postgresql"):
+        db.execute(
+            text(
+                "SELECT setval(pg_get_serial_sequence('intersections', 'id'), "
+                "COALESCE((SELECT MAX(id) FROM intersections), 1), true)"
+            )
+        )
+        db.commit()
 except Exception as e:
     print(f"Error seeding database: {e}")
     db.rollback()
@@ -54,8 +64,6 @@ app = FastAPI(
 )
 
 # CORS middleware configuration
-import os
-
 origins = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
@@ -79,7 +87,11 @@ app.include_router(traffic_router, prefix=settings.API_STR)
 app.include_router(auth_router, prefix=settings.API_STR)
 
 @app.get(f"{settings.API_STR}/health", tags=["Health"])
-def health_check():
+def health_check(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Database unavailable: {e}")
     return {
         "status": "healthy",
         "project": settings.PROJECT_NAME,

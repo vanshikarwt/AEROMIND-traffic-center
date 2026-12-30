@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { AlertTriangle, ShieldCheck, Flame, Send, Loader2 } from "lucide-react";
+import { API_BASE_URL } from "@/lib/config";
 
 interface PreemptionStatus {
   intersection_id: number;
@@ -54,7 +55,7 @@ export default function EmergencyControlCenter({
       }
 
       const res = await fetch(
-        `http://localhost:8000/api/v1/network/green-corridor?start=${startNode}&end=${endNode}`,
+        `${API_BASE_URL}/api/v1/network/green-corridor?start=${startNode}&end=${endNode}`,
         {
           headers,
         }
@@ -66,9 +67,19 @@ export default function EmergencyControlCenter({
         throw new Error("Forbidden: Insufficient privileges (Requires Operator or Admin role).");
       }
       if (!res.ok) {
-        throw new Error(`Corridor error status: ${res.status}`);
+        let message = `Corridor error status: ${res.status}`;
+        try {
+          const errData = await res.json();
+          if (errData?.detail) message = String(errData.detail);
+        } catch {
+          // keep fallback status message
+        }
+        throw new Error(message);
       }
       const data = await res.json();
+      if (!Array.isArray(data.path) || data.path.length === 0) {
+        throw new Error("No valid corridor route found between the selected intersections.");
+      }
       setSuccessMsg(`Green Corridor Path: ${data.path.map((id: number) => `INT-${String.fromCharCode(64 + id)}`).join(" -> ")} activated!`);
       
       // Trigger callback in parent to fetch immediately and update the simulation UI
