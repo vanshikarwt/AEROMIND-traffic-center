@@ -1,501 +1,556 @@
-from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
-from sqlalchemy.orm import Session
-from typing import List, Optional
-from app.api.auth import get_current_active_operator
-from pydantic import BaseModel, Field
 import json
-import tempfile
-import shutil
-import cv2
+import logging
+import math
 import os
-import random
+import tempfile
+from typing import Any, Dict, List
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Path,
+    Query,
+    UploadFile,
+    status,
+)
+from sqlalchemy.orm import Session
+
+from app.api.auth import get_current_active_operator
+from app.core.config import settings
 from app.core.database import get_db
-from app.models.traffic import Intersection as IntersectionModel, TrafficLog as TrafficLogModel, NetworkPropagationLog as NetworkPropagationLogModel
+from app.models.traffic import (
+    Intersection as IntersectionModel,
+    TrafficLog as TrafficLogModel,
+)
 from app.schemas.traffic import (
-    Intersection, IntersectionCreate,
+    ForecastAnalyticsResponse,
+    GreenCorridorRequest,
+    GreenCorridorResponse,
+    GridTelemetryResponse,
+    Intersection,
+    IntersectionCreate,
+    SignalStateResponse,
     TrafficLog,
-    SignalStateResponse, GridTelemetryResponse,
-    ForecastAnalyticsResponse
 )
 from app.services.density_engine import calculate_lane_density, estimate_queue_length
-from app.services.signal_intelligence import calculate_priority_score, allocate_green_time
+from app.services.forecasting_engine import generate_traffic_forecasts
+from app.services.network_manager import (
+    broadcast_traffic_propagation,
+    get_recent_incoming_volume,
+)
+from app.services.priority_engine import (
+    activate_green_corridor,
+    get_active_corridor,
+    get_active_override,
+    get_first_active_override,
+)
+from app.services.signal_intelligence import DEFAULT_LANES, recommend_signal_phase
+from app.services.video_processor import analyze_video_frame
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
-# Schema for the video processing request
-class ProcessVideoRequest(BaseModel):
-    video_path: Optional[str] = Field(default=None, description="Path to input video file (optional in mock mode)")
-    lane_polygon: List[List[float]] = Field(
-        ...,
-        description="A list of 4 coordinate points defining the lane polygon. E.g. [[x1, y1], [x2, y2], [x3, y3], [x4, y4]]"
-    )
-    mock_mode: bool = Field(default=False, description="Whether to run simulated frames instead of a real video stream")
+_ALLOWED_MIME_PREFIXES = ("video/",)
+_ALLOWED_GENERIC_MIMES = {"application/octet-stream", ""}
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB
 
-# Schema for the frame processing request
-class ProcessFrameRequest(BaseModel):
-    frame_width: int = Field(..., description="Width of the video frame")
-    frame_height: int = Field(..., description="Height of the video frame")
-    bounding_boxes: List[dict] = Field(..., description="List of dicts, each containing [x1, y1, x2, y2] coordinates from YOLO detection")
-    lane_polygon: List[List[float]] = Field(
-        ...,
-        description="A list of 4 coordinate points defining the lane polygon. E.g. [[x1, y1], [x2, y2], [x3, y3], [x4, y4]]"
-    )
 
-@router.post("/intersections", response_model=Intersection, tags=["Intersections"])
+def _parse_lane_polygon(lane_polygon_raw: str) -> List[List[float]]:
+    try:
+        poly = json.loads(lane_polygon_raw)
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid lane_polygon format. Must be a JSON list of 4 [x, y] coordinate pairs.",
+        )
+
+    if not isinstance(poly, list) or len(poly) != 4:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The lane_polygon must contain exactly 4 [x, y] coordinate points.",
+        )
+
+    normalized: List[List[float]] = []
+    for pt in poly:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Each lane_polygon point must be a [x, y] numeric pair.",
+            )
+        try:
+            x, y = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Each lane_polygon coordinate must be numeric.",
+            )
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="lane_polygon coordinates must be finite numbers.",
+            )
+        normalized.append([x, y])
+    return normalized
+
+
+def _validate_and_save_upload(upload: UploadFile) -> str:
+    safe_name = os.path.basename(upload.filename or "")
+    _, ext = os.path.splitext(safe_name)
+    ext_lower = ext.lower()
+
+    if ext_lower not in settings.allowed_video_extensions:
+        allowed = ", ".join(settings.allowed_video_extensions)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported video file extension. Allowed formats: {allowed}.",
+        )
+
+    content_type = (upload.content_type or "").lower().strip()
+    if (
+        content_type not in _ALLOWED_GENERIC_MIMES
+        and not content_type.startswith(_ALLOWED_MIME_PREFIXES)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported content type. Please upload a valid video file.",
+        )
+
+    temp_fd, temp_path = tempfile.mkstemp(suffix=ext_lower)
+    total_bytes = 0
+    max_bytes = settings.max_upload_size_bytes
+
+    try:
+        with os.fdopen(temp_fd, "wb") as out_file:
+            while True:
+                chunk = upload.file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File size exceeds the {settings.MAX_UPLOAD_SIZE_MB}MB upload limit.",
+                    )
+                out_file.write(chunk)
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded video file is empty.",
+            )
+        return temp_path
+    except Exception:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _resolve_density_percentage(log: TrafficLogModel) -> float:
+    if log.density_percentage is not None:
+        return max(0.0, min(100.0, float(log.density_percentage)))
+    return max(0.0, min(100.0, float(log.density) * 100.0))
+
+
+@router.post(
+    "/intersections",
+    response_model=Intersection,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Intersections"],
+)
 def create_intersection(
-    intersection: IntersectionCreate, 
+    intersection: IntersectionCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_active_operator("Admin"))
-):
-    """
-    Create a new traffic intersection entry.
-    """
+    current_user: Dict[str, str] = Depends(get_current_active_operator("Admin")),
+) -> IntersectionModel:
+    """Register a new simulated traffic intersection (Admin only)."""
     db_intersection = IntersectionModel(
-        name=intersection.name,
+        name=intersection.name.strip(),
         latitude=intersection.latitude,
         longitude=intersection.longitude,
-        status=intersection.status
+        status=intersection.status,
     )
     db.add(db_intersection)
     db.commit()
     db.refresh(db_intersection)
+    logger.info("Intersection created id=%s by user=%s", db_intersection.id, current_user["username"])
     return db_intersection
 
+
 @router.get("/intersections", response_model=List[Intersection], tags=["Intersections"])
-def list_intersections(db: Session = Depends(get_db)):
-    """
-    Retrieve all registered traffic intersections.
-    """
-    return db.query(IntersectionModel).all()
+def list_intersections(db: Session = Depends(get_db)) -> List[IntersectionModel]:
+    """Retrieve all registered traffic intersections ordered by ID."""
+    return db.query(IntersectionModel).order_by(IntersectionModel.id.asc()).all()
 
-@router.get("/intersections/{intersection_id}/logs", response_model=List[TrafficLog], tags=["Traffic Logs"])
+
+@router.get(
+    "/intersections/{intersection_id}/logs",
+    response_model=List[TrafficLog],
+    tags=["Traffic Logs"],
+)
 def get_traffic_logs(
-    intersection_id: int,
+    intersection_id: int = Path(..., ge=1),
     limit: int = Query(default=100, ge=1, le=500),
-    db: Session = Depends(get_db)
-):
-    """
-    Retrieve logs of traffic metrics for a specific intersection.
-    """
-    intersection = db.query(IntersectionModel).filter(IntersectionModel.id == intersection_id).first()
+    db: Session = Depends(get_db),
+) -> List[TrafficLogModel]:
+    """Retrieve recent traffic metrics logs for a specific intersection."""
+    intersection = (
+        db.query(IntersectionModel).filter(IntersectionModel.id == intersection_id).first()
+    )
     if not intersection:
-        raise HTTPException(status_code=404, detail="Intersection not found")
-        
-    logs = db.query(TrafficLogModel)\
-        .filter(TrafficLogModel.intersection_id == intersection_id)\
-        .order_by(TrafficLogModel.timestamp.desc())\
-        .limit(limit)\
-        .all()
-    return logs
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Intersection not found")
 
-@router.post("/intersections/{intersection_id}/process", response_model=TrafficLog, tags=["Video Processing"])
+    return (
+        db.query(TrafficLogModel)
+        .filter(TrafficLogModel.intersection_id == intersection_id)
+        .order_by(TrafficLogModel.timestamp.desc())
+        .limit(limit)
+        .all()
+    )
+
+
+@router.post(
+    "/intersections/{intersection_id}/process",
+    response_model=TrafficLog,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Video Processing"],
+)
 def process_video(
-    intersection_id: int,
+    intersection_id: int = Path(..., ge=1),
     file: UploadFile = File(...),
     lane_polygon: str = Form(...),
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_active_operator("Traffic Operator"))
-):
+    current_user: Dict[str, str] = Depends(get_current_active_operator("Traffic Operator")),
+) -> TrafficLogModel:
     """
-    Process an uploaded traffic video file using the density engine
-    and save the computed TrafficLog to the database.
+    Validate and analyze an uploaded traffic video file and persist a TrafficLog
+    with honest data_source / is_simulated provenance (Traffic Operator or Admin).
     """
-    intersection = db.query(IntersectionModel).filter(IntersectionModel.id == intersection_id).first()
+    intersection = (
+        db.query(IntersectionModel).filter(IntersectionModel.id == intersection_id).first()
+    )
     if not intersection:
-        raise HTTPException(status_code=404, detail="Intersection not found")
-        
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Intersection not found")
+
+    poly_list = _parse_lane_polygon(lane_polygon)
+    temp_file_path = _validate_and_save_upload(file)
+
     try:
-        poly_list = json.loads(lane_polygon)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid lane_polygon format. Must be JSON list of 4 coordinate pairs.")
-        
-    if (
-        not isinstance(poly_list, list)
-        or len(poly_list) != 4
-        or not all(
-            isinstance(pt, (list, tuple))
-            and len(pt) == 2
-            and all(isinstance(c, (int, float)) for c in pt)
-            for pt in poly_list
-        )
-    ):
-        raise HTTPException(status_code=400, detail="The lane_polygon must contain exactly 4 numeric [x, y] coordinate points.")
-        
-    # Save uploaded file to a unique temporary file (prevents path traversal and race collisions)
-    safe_filename = os.path.basename(file.filename or "upload.mp4")
-    _, file_ext = os.path.splitext(safe_filename)
-    temp_fd, temp_file_path = tempfile.mkstemp(suffix=file_ext or ".mp4")
-    os.close(temp_fd)
-    with open(temp_file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-        
-    try:
-        # Load YOLO model
-        model = None
         try:
-            from ultralytics import YOLO
-            model = YOLO("yolov8n.pt")
-        except Exception:
-            pass
-            
-        cap = cv2.VideoCapture(temp_file_path)
-        is_opened = cap.isOpened()
-        ret = False
-        frame_width = 640
-        frame_height = 480
-        bounding_boxes = []
+            analysis = analyze_video_frame(temp_file_path, poly_list)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
 
-        if is_opened:
-            frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
-            frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
-            ret, frame = cap.read()
-            
-        is_emergency = False
-        vehicle_type = "Ambulance"
-        
-        filename_lower = safe_filename.lower()
-        if any(kw in filename_lower for kw in ["emergency", "ambulance", "police", "fire"]):
-            is_emergency = True
-            if "police" in filename_lower:
-                vehicle_type = "Police Car"
-            elif "fire" in filename_lower:
-                vehicle_type = "Fire Truck"
-            else:
-                vehicle_type = "Ambulance"
-
-        if is_opened and ret and model is not None:
-            results = model(frame, verbose=False)
-            for result in results:
-                boxes = result.boxes
-                for box in boxes:
-                    cls = int(box.cls[0])
-                    if cls in [10, 11, 12]:  # Mock emergency classes: fire hydrant, stop sign, parking meter
-                        is_emergency = True
-                        if cls == 10:
-                            vehicle_type = "Fire Truck"
-                        elif cls == 12:
-                            vehicle_type = "Police Car"
-                        else:
-                            vehicle_type = "Ambulance"
-                        xyxy = box.xyxy[0].tolist()
-                        bounding_boxes.append({"box": xyxy})
-                    elif cls in [2, 3, 5, 7]:
-                        xyxy = box.xyxy[0].tolist()
-                        bounding_boxes.append({"box": xyxy})
-        else:
-            # Mock bounding boxes inside polygon bounds if frame reading/YOLO not available or file cannot be opened
-            import numpy as np
-            poly_np = np.array(poly_list, dtype=np.int32)
-            x_min, y_min = poly_np.min(axis=0)
-            x_max, y_max = poly_np.max(axis=0)
-            num_vehicles = int(np.random.randint(2, 6))
-            for _ in range(num_vehicles):
-                w = int(np.random.randint(30, 70))
-                h = int(np.random.randint(30, 70))
-                low_x = max(0, int(x_min) - 10)
-                high_x = max(low_x + 1, min(max(1, frame_width - w), int(x_max) - w + 10))
-                low_y = max(0, int(y_min) - 10)
-                high_y = max(low_y + 1, min(max(1, frame_height - h), int(y_max) - h + 10))
-                x1 = int(np.random.randint(low_x, high_x))
-                y1 = int(np.random.randint(low_y, high_y))
-                bounding_boxes.append({"box": [float(x1), float(y1), float(x1 + w), float(y1 + h)]})
-
-        if is_emergency:
-            target_lane = "Northbound (L1)"
-            if "south" in filename_lower:
-                target_lane = "Southbound (L2)"
-            elif "east" in filename_lower:
-                target_lane = "Eastbound (L3)"
-            elif "west" in filename_lower:
-                target_lane = "Westbound (L4)"
-                
-            from app.services.priority_engine import activate_emergency_override
-            activate_emergency_override(
-                db=db,
-                intersection_id=intersection_id,
-                target_lane=target_lane,
-                vehicle_type=vehicle_type
-            )
-            
-        if is_opened:
-            cap.release()
-            
-        # Calculate metrics using density engine
         metrics = calculate_lane_density(
-            frame_width=frame_width,
-            frame_height=frame_height,
-            bounding_boxes=bounding_boxes,
-            lane_polygon=poly_list
+            frame_width=analysis["frame_width"],
+            frame_height=analysis["frame_height"],
+            bounding_boxes=analysis["bounding_boxes"],
+            lane_polygon=poly_list,
         )
-        
         queue_length = estimate_queue_length(
-            bounding_boxes=bounding_boxes,
-            lane_polygon=poly_list
+            bounding_boxes=analysis["bounding_boxes"],
+            lane_polygon=poly_list,
         )
-        
-        # Save to DB
+
         db_log = TrafficLogModel(
             intersection_id=intersection_id,
             vehicle_count=metrics["vehicle_count_in_lane"],
             density=metrics["density_percentage"] / 100.0,
             density_percentage=metrics["density_percentage"],
             queue_length_pixels=queue_length,
-            congestion_level=metrics["congestion_level"]
+            congestion_level=metrics["congestion_level"],
+            data_source=analysis["data_source"],
+            is_simulated=analysis["is_simulated"],
         )
         db.add(db_log)
         db.commit()
         db.refresh(db_log)
-        
-        # Broadcast traffic propagation to downstream intersections
+
         try:
-            from app.services.network_manager import broadcast_traffic_propagation
             broadcast_traffic_propagation(
                 db=db,
                 origin_intersection_id=intersection_id,
                 vehicle_count=db_log.vehicle_count,
-                congestion_level=db_log.congestion_level
+                congestion_level=db_log.congestion_level,
+                is_simulated=True,
             )
-        except Exception as e:
-            print(f"Error broadcasting traffic propagation: {e}")
-            
+        except Exception as exc:
+            logger.warning(
+                "Downstream traffic propagation failed for intersection_id=%s (%s)",
+                intersection_id,
+                exc.__class__.__name__,
+            )
+
+        logger.info(
+            "Processed upload for intersection_id=%s user=%s source=%s simulated=%s",
+            intersection_id,
+            current_user["username"],
+            db_log.data_source,
+            db_log.is_simulated,
+        )
         return db_log
-        
     finally:
-        # Cleanup temporary file
         if os.path.exists(temp_file_path):
             try:
                 os.remove(temp_file_path)
-            except Exception:
+            except OSError:
                 pass
 
 
-@router.get("/intersections/{intersection_id}/signal-state", response_model=SignalStateResponse, tags=["Signal Intelligence"])
-def get_signal_state(intersection_id: int, db: Session = Depends(get_db)):
+@router.get(
+    "/intersections/{intersection_id}/signal-state",
+    response_model=SignalStateResponse,
+    tags=["Signal Intelligence"],
+)
+def get_signal_state(
+    intersection_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
     """
-    Evaluate all connected lanes for an intersection, compute priority scores,
-    and determine which lane gets the green light and its duration.
+    Return the simulated signal phase recommendation (or active simulated override)
+    for an intersection. Advisory simulation only; does not control live hardware.
     """
-    intersection = db.query(IntersectionModel).filter(IntersectionModel.id == intersection_id).first()
-    if not intersection:
-        raise HTTPException(status_code=404, detail="Intersection not found")
-
-    # Check for active emergency overrides
-    from app.services.priority_engine import EMERGENCY_OVERRIDES
-
-    override = EMERGENCY_OVERRIDES.get(intersection_id)
-    if override:
-        if datetime.utcnow() - override["timestamp"] < timedelta(seconds=60):
-            lane_names = [
-                "Northbound (L1)",
-                "Southbound (L2)",
-                "Eastbound (L3)",
-                "Westbound (L4)"
-            ]
-            lanes_data = []
-            for name in lane_names:
-                is_target = name == override["target_lane"]
-                lanes_data.append({
-                    "lane_name": name,
-                    "density": 100.0 if is_target else 0.0,
-                    "vehicle_count": 20 if is_target else 0,
-                    "waiting_time": 0.0,
-                    "historical_traffic": 50.0 if is_target else 0.0,
-                    "priority_score": 999.0 if is_target else 0.0
-                })
-            
-            return {
-                "intersection_id": intersection_id,
-                "intersection_name": intersection.name,
-                "current_green_lane": override["target_lane"],
-                "green_time_seconds": 60,
-                "lanes": lanes_data
-            }
-        else:
-            EMERGENCY_OVERRIDES.pop(intersection_id, None)
-
-    # Fetch the latest TrafficLog for this intersection as a baseline
-    latest_log = db.query(TrafficLogModel)\
-        .filter(TrafficLogModel.intersection_id == intersection_id)\
-        .order_by(TrafficLogModel.timestamp.desc())\
-        .first()
-
-    base_density = (
-        float(latest_log.density_percentage)
-        if latest_log and latest_log.density_percentage is not None
-        else (float(latest_log.density) * 100.0 if latest_log else 35.0)
+    intersection = (
+        db.query(IntersectionModel).filter(IntersectionModel.id == intersection_id).first()
     )
-    base_count = latest_log.vehicle_count if latest_log else 10
+    if not intersection:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Intersection not found")
 
-    # Fetch active network propagation logs targeting this intersection in the last 5 minutes
-    five_minutes_ago = datetime.utcnow() - timedelta(minutes=5)
-    incoming_logs = db.query(NetworkPropagationLogModel).filter(
-        NetworkPropagationLogModel.target_intersection_id == intersection_id,
-        NetworkPropagationLogModel.timestamp >= five_minutes_ago
-    ).all()
-    predicted_incoming = sum(log.predicted_vehicle_count for log in incoming_logs)
+    override = get_active_override(db, intersection_id)
+    if override is not None:
+        lanes_data = [
+            {
+                "lane_name": name,
+                "density": 100.0 if name == override.target_lane else 0.0,
+                "vehicle_count": 20 if name == override.target_lane else 0,
+                "waiting_time": 0.0,
+                "historical_traffic": 0.0,
+                "priority_score": 999.0 if name == override.target_lane else 0.0,
+            }
+            for name in DEFAULT_LANES
+        ]
+        return {
+            "intersection_id": intersection_id,
+            "intersection_name": intersection.name,
+            "current_green_lane": override.target_lane,
+            "green_time_seconds": 60,
+            "lanes": lanes_data,
+            "override_active": True,
+            "override_vehicle_type": override.vehicle_type,
+            "data_source": "simulated",
+            "is_simulated": True,
+            "recommendation_note": (
+                "Simulated emergency override active; not connected to live signal hardware."
+            ),
+        }
 
-    lane_names = [
-        "Northbound (L1)",
-        "Southbound (L2)",
-        "Eastbound (L3)",
-        "Westbound (L4)"
-    ]
+    latest_log = (
+        db.query(TrafficLogModel)
+        .filter(TrafficLogModel.intersection_id == intersection_id)
+        .order_by(TrafficLogModel.timestamp.desc())
+        .first()
+    )
 
-    lanes_data = []
-    for name in lane_names:
-        # Add some variation to density, count, waiting time, and historical traffic
-        density = max(0.0, min(100.0, base_density + random.uniform(-15.0, 15.0)))
-        vehicle_count = max(0, int(base_count + random.randint(-4, 6)))
-        waiting_time = max(0.0, random.uniform(15.0, 120.0))
-        historical_traffic = max(0.0, base_count * 1.2 + random.uniform(-5.0, 5.0))
+    if latest_log is not None:
+        base_density = _resolve_density_percentage(latest_log)
+        base_count = max(0, int(latest_log.vehicle_count))
+        source = getattr(latest_log, "data_source", "simulated")
+    else:
+        base_density = 0.0
+        base_count = 0
+        source = "insufficient_data"
 
-        priority_score = calculate_priority_score(
-            density=density,
-            vehicle_count=vehicle_count,
-            waiting_time=waiting_time,
-            historical_traffic=historical_traffic,
-            predicted_incoming=predicted_incoming
-        )
-
-        lanes_data.append({
-            "lane_name": name,
-            "density": round(density, 2),
-            "vehicle_count": vehicle_count,
-            "waiting_time": round(waiting_time, 2),
-            "historical_traffic": round(historical_traffic, 2),
-            "priority_score": round(priority_score, 2)
-        })
-
-    # Determine which lane gets the green light
-    green_lane = max(lanes_data, key=lambda x: x["priority_score"])
-    green_time = allocate_green_time(green_lane["priority_score"])
+    predicted_incoming = get_recent_incoming_volume(db, intersection_id)
+    recommendation = recommend_signal_phase(
+        base_density=base_density,
+        base_vehicle_count=base_count,
+        predicted_incoming=predicted_incoming,
+    )
 
     return {
         "intersection_id": intersection_id,
         "intersection_name": intersection.name,
-        "current_green_lane": green_lane["lane_name"],
-        "green_time_seconds": green_time,
-        "lanes": lanes_data
+        "current_green_lane": recommendation["current_green_lane"],
+        "green_time_seconds": recommendation["green_time_seconds"],
+        "lanes": recommendation["lanes"],
+        "override_active": False,
+        "override_vehicle_type": None,
+        "data_source": source,
+        "is_simulated": True,
+        "recommendation_note": (
+            "Simulated recommendation based on aggregate lane telemetry; "
+            "not connected to live signal hardware."
+        ),
     }
 
 
-@router.get("/network/grid-telemetry", response_model=GridTelemetryResponse, tags=["Network Management"])
-def get_grid_telemetry(db: Session = Depends(get_db)):
+@router.get(
+    "/network/grid-telemetry",
+    response_model=GridTelemetryResponse,
+    tags=["Network Management"],
+)
+def get_grid_telemetry(db: Session = Depends(get_db)) -> Dict[str, Any]:
     """
-    Retrieve the latest density, status, count, and operational state
-    for all core intersections in the grid network (A, B, C, D, E).
-    Compute the overall system-wide network congestion index.
+    Return the latest telemetry for all registered intersections plus any active
+    database-backed simulated preemption override or green corridor.
+    Never fabricates random node readings when no logs exist.
     """
-    target_ids = [1, 2, 3, 4, 5, 6]
-    
-    nodes_telemetry = []
-    total_density = 0.0
+    intersections = db.query(IntersectionModel).order_by(IntersectionModel.id.asc()).all()
+    nodes_telemetry: List[Dict[str, Any]] = []
+    density_samples: List[float] = []
+    any_simulated = False
 
-    for node_id in target_ids:
-        intersection = db.query(IntersectionModel).filter(IntersectionModel.id == node_id).first()
-        if not intersection:
-            intersection_name = f"Intersection {chr(64 + node_id)}"
-            intersection_status = "active"
-        else:
-            intersection_name = intersection.name
-            intersection_status = intersection.status
-
-        # Get active network propagation logs targeting this node in the last 5 minutes
-        five_minutes_ago = datetime.utcnow() - timedelta(minutes=5)
-        incoming_logs = db.query(NetworkPropagationLogModel).filter(
-            NetworkPropagationLogModel.target_intersection_id == node_id,
-            NetworkPropagationLogModel.timestamp >= five_minutes_ago
-        ).all()
-        predicted_incoming = sum(log.predicted_vehicle_count for log in incoming_logs)
-
-        latest_log = db.query(TrafficLogModel)\
-            .filter(TrafficLogModel.intersection_id == node_id)\
-            .order_by(TrafficLogModel.timestamp.desc())\
+    for intersection in intersections:
+        predicted_incoming = get_recent_incoming_volume(db, intersection.id)
+        latest_log = (
+            db.query(TrafficLogModel)
+            .filter(TrafficLogModel.intersection_id == intersection.id)
+            .order_by(TrafficLogModel.timestamp.desc())
             .first()
+        )
 
-        if latest_log:
-            density_percentage = (
-                float(latest_log.density_percentage)
-                if latest_log.density_percentage is not None
-                else float(latest_log.density) * 100.0
-            )
-            vehicle_count = latest_log.vehicle_count
+        if latest_log is not None:
+            density_pct = _resolve_density_percentage(latest_log)
+            vehicle_count = max(0, int(latest_log.vehicle_count))
             congestion_level = latest_log.congestion_level
+            has_recent = True
+            source = getattr(latest_log, "data_source", "simulated")
+            node_simulated = bool(getattr(latest_log, "is_simulated", True))
+            density_samples.append(density_pct)
         else:
-            density_percentage = random.uniform(10.0, 50.0)
-            vehicle_count = random.randint(2, 12)
-            congestion_level = "Low" if density_percentage < 30.0 else "Medium"
-            # Occasionally exceed 20 to check UI directional arrow rendering during simulation
-            predicted_incoming = random.uniform(0.0, 25.0)
+            density_pct = 0.0
+            vehicle_count = 0
+            congestion_level = "Low"
+            has_recent = False
+            source = "insufficient_data"
+            node_simulated = True
 
-        nodes_telemetry.append({
-            "intersection_id": node_id,
-            "name": intersection_name,
-            "density_percentage": round(density_percentage, 2),
-            "vehicle_count": vehicle_count,
-            "congestion_level": congestion_level,
-            "status": intersection_status,
-            "predicted_incoming_vehicles": round(predicted_incoming, 2)
-        })
-        total_density += density_percentage
+        if node_simulated:
+            any_simulated = True
 
-    network_congestion_index = total_density / len(target_ids) if target_ids else 0.0
+        nodes_telemetry.append(
+            {
+                "intersection_id": intersection.id,
+                "name": intersection.name,
+                "density_percentage": round(density_pct, 2),
+                "vehicle_count": vehicle_count,
+                "congestion_level": congestion_level,
+                "status": intersection.status,
+                "predicted_incoming_vehicles": predicted_incoming,
+                "has_recent_telemetry": has_recent,
+                "data_source": source,
+                "is_simulated": node_simulated,
+            }
+        )
 
-    # Fetch active overrides and corridor paths
-    import app.services.priority_engine as pe
-    pe.cleanup_expired_overrides(ttl_seconds=60)
-    
+    network_congestion_index = (
+        round(sum(density_samples) / len(density_samples), 2) if density_samples else 0.0
+    )
+
+    override = get_first_active_override(db)
     active_preemption = None
-    for int_id, override in list(pe.EMERGENCY_OVERRIDES.items()):
-        # Return details of the first active emergency override we find
+    if override is not None:
+        any_simulated = any_simulated or bool(override.is_simulated)
         active_preemption = {
-            "intersection_id": int_id,
-            "vehicle_type": override["vehicle_type"],
-            "lane": override["target_lane"],
-            "timestamp": override["timestamp"]
+            "intersection_id": override.intersection_id,
+            "vehicle_type": override.vehicle_type,
+            "lane": override.target_lane,
+            "timestamp": override.created_at,
+            "expires_at": override.expires_at,
+            "triggered_by": override.triggered_by,
+            "is_simulated": override.is_simulated,
         }
-        break
 
-    green_corridor_path = None
-    if pe.ACTIVE_CORRIDOR_PATH and pe.ACTIVE_CORRIDOR_TIMESTAMP:
-        if datetime.utcnow() - pe.ACTIVE_CORRIDOR_TIMESTAMP < timedelta(seconds=60):
-            green_corridor_path = pe.ACTIVE_CORRIDOR_PATH
-        else:
-            pe.ACTIVE_CORRIDOR_PATH = None
-            pe.ACTIVE_CORRIDOR_TIMESTAMP = None
+    corridor = get_active_corridor(db)
+    green_corridor_path = corridor["path"] if corridor else None
+    if corridor:
+        any_simulated = any_simulated or bool(corridor.get("is_simulated", True))
 
     return {
         "nodes": nodes_telemetry,
-        "network_congestion_index": round(network_congestion_index, 2),
+        "network_congestion_index": network_congestion_index,
         "active_preemption": active_preemption,
-        "green_corridor_path": green_corridor_path
+        "green_corridor_path": green_corridor_path,
+        "is_simulated": any_simulated or not intersections,
     }
 
 
-@router.get("/network/green-corridor", tags=["Network Management"])
-async def get_green_corridor_route(
-    start: int = Query(..., ge=1, le=6), 
-    end: int = Query(..., ge=1, le=6),
-    current_user: dict = Depends(get_current_active_operator("Traffic Operator"))
-):
+@router.post(
+    "/network/green-corridor",
+    response_model=GreenCorridorResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Network Management"],
+)
+def create_green_corridor(
+    payload: GreenCorridorRequest,
+    db: Session = Depends(get_db),
+    current_user: Dict[str, str] = Depends(get_current_active_operator("Traffic Operator")),
+) -> Dict[str, Any]:
     """
-    Compute shortest route and trigger pre-clearance queue flushes along the path.
+    Compute the shortest simulated emergency corridor between two intersections
+    and persist the active corridor and origin override (Traffic Operator or Admin).
     """
-    from app.services.priority_engine import predict_green_corridor_route
-    return predict_green_corridor_route(start, end)
+    start_node = (
+        db.query(IntersectionModel)
+        .filter(IntersectionModel.id == payload.start_intersection_id)
+        .first()
+    )
+    end_node = (
+        db.query(IntersectionModel)
+        .filter(IntersectionModel.id == payload.end_intersection_id)
+        .first()
+    )
+    if not start_node or not end_node:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Origin or destination intersection not found.",
+        )
+
+    result = activate_green_corridor(
+        db=db,
+        start_intersection_id=payload.start_intersection_id,
+        end_intersection_id=payload.end_intersection_id,
+        vehicle_type=payload.vehicle_type,
+        triggered_by=current_user["username"],
+        is_simulated=True,
+    )
+    if not result["path"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No valid directed corridor route exists between the selected intersections.",
+        )
+
+    logger.info(
+        "Simulated green corridor activated path=%s user=%s",
+        result["path"],
+        current_user["username"],
+    )
+    return {
+        **result,
+        "note": "Simulated green corridor routing only; not connected to live traffic infrastructure.",
+    }
 
 
-@router.get("/analytics/forecast/{intersection_id}", response_model=ForecastAnalyticsResponse, tags=["Analytics"])
-def get_traffic_forecast(intersection_id: int, db: Session = Depends(get_db)):
-    """
-    Generate traffic forecasts for the next 5, 15, and 30 minutes.
-    """
-    intersection = db.query(IntersectionModel).filter(IntersectionModel.id == intersection_id).first()
+@router.get(
+    "/analytics/forecast/{intersection_id}",
+    response_model=ForecastAnalyticsResponse,
+    tags=["Analytics"],
+)
+def get_traffic_forecast(
+    intersection_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Generate 5-, 15-, and 30-minute congestion forecasts for an intersection."""
+    intersection = (
+        db.query(IntersectionModel).filter(IntersectionModel.id == intersection_id).first()
+    )
     if not intersection:
-        raise HTTPException(status_code=404, detail="Intersection not found")
-        
-    from app.services.forecasting_engine import generate_traffic_forecasts
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Intersection not found")
+
     return generate_traffic_forecasts(db, intersection_id)
-
-

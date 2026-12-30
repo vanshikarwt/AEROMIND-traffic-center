@@ -4,68 +4,73 @@
 
 @layer base {
   html {
-    color-scheme: dark;
+    color-scheme: light;
+    scroll-behavior: smooth;
+    background-color: #f5f7f8;
+    color: #172b38;
+  }
+
+  body {
+    background-color: #f5f7f8;
+    color: #172b38;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: rgba(57, 124, 131, 0.18);
+    color: #183447;
   }
 
   :focus-visible {
-    outline: 2px solid #10b981;
+    outline: 2px solid #397c83;
     outline-offset: 2px;
   }
 }
 
-@keyframes dash {
+.aero-route-dash {
+  stroke-dasharray: 8 6;
+  animation: route-flow 2s linear infinite;
+}
+
+@keyframes route-flow {
+  from {
+    stroke-dashoffset: 28;
+  }
   to {
-    stroke-dashoffset: -40;
+    stroke-dashoffset: 0;
   }
-}
-
-.animate-dash {
-  animation: dash 2.5s linear infinite;
-}
-
-@keyframes strobe {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1.1);
-    filter: drop-shadow(0 0 12px rgba(52, 211, 153, 0.9));
-  }
-  50% {
-    opacity: 0.4;
-    transform: scale(0.95);
-    filter: drop-shadow(0 0 2px rgba(52, 211, 153, 0.2));
-  }
-}
-
-.animate-strobe {
-  animation: strobe 0.6s ease-in-out infinite;
 }
 
 @keyframes fade-in {
   from {
     opacity: 0;
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
+    transform: translateY(0);
   }
 }
 
 .animate-fade-in {
-  animation: fade-in 0.2s ease-out;
+  animation: fade-in 0.25s ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-dash,
-  .animate-strobe,
+  html {
+    scroll-behavior: auto;
+  }
+
+  .aero-route-dash,
   .animate-fade-in,
   .animate-pulse,
   .animate-spin,
-  .animate-bounce,
-  .animate-radar-sweep {
+  .animate-bounce {
     animation: none !important;
   }
 
   * {
-    scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
   }
 }

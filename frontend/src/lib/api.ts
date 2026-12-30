@@ -27,6 +27,16 @@ export interface CurrentUser {
   role: UserRole;
 }
 
+export interface IntersectionSummary {
+  id: number;
+  name: string;
+  latitude: number;
+  longitude: number;
+  status: IntersectionStatus;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
 export interface TrafficLog {
   id: number;
   intersection_id: number;
@@ -217,6 +227,9 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   me: (token: string) => apiFetch<CurrentUser>("/api/v1/auth/me", {}, token),
+  listIntersections: () => apiFetch<IntersectionSummary[]>("/api/v1/intersections"),
+  intersectionLogs: (intersectionId: number, limit: number = 25) =>
+    apiFetch<TrafficLog[]>(`/api/v1/intersections/${intersectionId}/logs?limit=${limit}`),
   gridTelemetry: () => apiFetch<GridTelemetryResponse>("/api/v1/network/grid-telemetry"),
   signalState: (intersectionId: number) =>
     apiFetch<SignalStateResponse>(`/api/v1/intersections/${intersectionId}/signal-state`),

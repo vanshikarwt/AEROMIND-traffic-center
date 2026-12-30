@@ -6,35 +6,56 @@ const config: Config = {
     "./src/components/**/*.{js,ts,jsx,tsx,mdx}",
     "./src/app/**/*.{js,ts,jsx,tsx,mdx}",
   ],
-  darkMode: "class",
   theme: {
     extend: {
       colors: {
-        command: {
-  bg: "#f8fafc",       // Clean light slate background (Soft on eyes)
-  card: "#ffffff",     // Pure white card background for crisp layering
-  border: "#e2e8f0",   // Subtle light gray border
-  text: "#0f172a",     // Deep dark slate text for perfect readability
-  accent: "#059669"    // Emerald green slightly deepened for light mode contrast
-},
+        aero: {
+          bg: "#F5F7F8",
+          surface: "#FFFFFF",
+          primary: "#183447",
+          "primary-hover": "#122837",
+          secondary: "#8296AA",
+          accent: "#397C83",
+          "accent-hover": "#2E666C",
+          text: "#172B38",
+          muted: "#64748B",
+          border: "#E2E8F0",
+          soft: "#EDF2F5",
+        },
       },
-      animation: {
-        "radar-sweep": "radar-sweep 6s linear infinite",
-        "pulse-slow": "pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite",
-        "glow-pulse": "glow-pulse 2s ease-in-out infinite",
+      fontFamily: {
+        sans: ["var(--font-inter)", "Inter", "ui-sans-serif", "system-ui", "sans-serif"],
+        mono: ["var(--font-mono)", "JetBrains Mono", "ui-monospace", "SFMono-Regular", "monospace"],
+      },
+      borderRadius: {
+        card: "1.25rem", // 20px
+        panel: "1.5rem", // 24px
+        control: "0.75rem", // 12px
+      },
+      boxShadow: {
+        soft: "0 1px 2px rgba(23, 43, 56, 0.04), 0 4px 16px rgba(23, 43, 56, 0.05)",
+        "soft-hover":
+          "0 4px 12px rgba(23, 43, 56, 0.07), 0 12px 28px rgba(23, 43, 56, 0.08)",
+        hero: "0 20px 50px rgba(24, 52, 71, 0.14)",
+        nav: "0 1px 0 rgba(226, 232, 240, 0.9)",
       },
       keyframes: {
-        "radar-sweep": {
-          "0%": { transform: "rotate(0deg)" },
-          "100%": { transform: "rotate(360deg)" },
+        "fade-in": {
+          "0%": { opacity: "0", transform: "translateY(6px)" },
+          "100%": { opacity: "1", transform: "translateY(0)" },
         },
-        "glow-pulse": {
-          "0%, 100%": { opacity: "0.5", filter: "drop-shadow(0 0 4px rgba(16, 185, 129, 0.4))" },
-          "50%": { opacity: "1", filter: "drop-shadow(0 0 12px rgba(16, 185, 129, 0.8))" },
+        "route-flow": {
+          "0%": { strokeDashoffset: "36" },
+          "100%": { strokeDashoffset: "0" },
         },
+      },
+      animation: {
+        "fade-in": "fade-in 0.25s ease-out",
+        "route-flow": "route-flow 2s linear infinite",
       },
     },
   },
   plugins: [],
 };
+
 export default config;

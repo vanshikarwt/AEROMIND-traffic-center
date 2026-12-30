@@ -15,13 +15,13 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "AeroMind Traffic Center — Traffic Analytics & Simulation Dashboard",
+  title: "AeroMind — Traffic Intelligence Center",
   description:
-    "Full-stack traffic analytics platform with adaptive signal simulation, optional YOLOv8 video detection, congestion forecasting, and RBAC-protected green corridor simulations.",
+    "Explore smart-city traffic patterns, intersection activity, adaptive signal simulations, optional YOLOv8 video analysis, and congestion forecasts.",
 };
 
 export const viewport: Viewport = {
-  themeColor: "#070b13",
+  themeColor: "#F5F7F8",
   width: "device-width",
   initialScale: 1,
 };
@@ -34,9 +34,9 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`dark ${inter.variable} ${jetbrainsMono.variable} bg-[#070b13] text-slate-100`}
+      className={`${inter.variable} ${jetbrainsMono.variable} bg-aero-bg text-aero-text`}
     >
-      <body className="min-h-screen overflow-x-hidden font-sans antialiased">
+      <body className="min-h-screen overflow-x-hidden bg-aero-bg font-sans text-aero-text antialiased">
         {children}
       </body>
     </html>
