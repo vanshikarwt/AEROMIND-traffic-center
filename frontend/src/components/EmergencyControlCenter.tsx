@@ -1,20 +1,14 @@
 "use client";
 
 import React, { useState } from "react";
-import { AlertTriangle, ShieldCheck, Flame, Send, Loader2 } from "lucide-react";
-import { API_BASE_URL } from "@/lib/config";
-
-interface PreemptionStatus {
-  intersection_id: number;
-  vehicle_type: string;
-  lane: string;
-  timestamp: string;
-}
+import { AlertTriangle, Flame, Loader2, Send, ShieldCheck } from "lucide-react";
+import { ApiError, PreemptionStatus, api } from "@/lib/api";
 
 interface EmergencyControlCenterProps {
   activePreemption: PreemptionStatus | null;
   greenCorridorPath: number[] | null;
   onOverrideTriggered: () => void;
+  onRequireLogin?: () => void;
   token: string | null;
 }
 
@@ -24,126 +18,148 @@ const INTERSECTIONS = [
   { id: 3, name: "Intersection C (FDR Drive)" },
   { id: 4, name: "Intersection D (Madison Ave)" },
   { id: 5, name: "Intersection E (Lexington)" },
-  { id: 6, name: "Intersection F (7th Ave)" }
+  { id: 6, name: "Intersection F (7th Ave)" },
 ];
+
+const VEHICLE_TYPES = [
+  "Ambulance (Simulated)",
+  "Fire Truck (Simulated)",
+  "Police Unit (Simulated)",
+];
+
+const formatNodeCode = (id: number) => `INT-${String.fromCharCode(64 + id)}`;
 
 export default function EmergencyControlCenter({
   activePreemption,
   greenCorridorPath,
   onOverrideTriggered,
-  token
+  onRequireLogin,
+  token,
 }: EmergencyControlCenterProps) {
   const [startNode, setStartNode] = useState<number>(1);
   const [endNode, setEndNode] = useState<number>(5);
+  const [vehicleType, setVehicleType] = useState<string>(VEHICLE_TYPES[0]);
   const [loading, setLoading] = useState<boolean>(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const handleManualOverride = async () => {
-    if (startNode === endNode) {
-      setErrorMsg("Origin and Destination nodes must be different.");
+    if (!token) {
+      setErrorMsg("Sign in as a Traffic Operator or Admin to activate a simulated corridor.");
+      onRequireLogin?.();
       return;
     }
+    if (startNode === endNode) {
+      setErrorMsg("Origin and destination intersections must be different.");
+      return;
+    }
+
     setLoading(true);
     setErrorMsg(null);
     setSuccessMsg(null);
 
     try {
-      const headers: Record<string, string> = {};
-      if (token) {
-        headers["Authorization"] = `Bearer ${token}`;
-      }
-
-      const res = await fetch(
-        `${API_BASE_URL}/api/v1/network/green-corridor?start=${startNode}&end=${endNode}`,
+      const data = await api.activateGreenCorridor(
         {
-          headers,
-        }
+          start_intersection_id: startNode,
+          end_intersection_id: endNode,
+          vehicle_type: vehicleType,
+        },
+        token
       );
-      if (res.status === 401) {
-        throw new Error("Unauthorized: Please log in using the header options.");
-      }
-      if (res.status === 403) {
-        throw new Error("Forbidden: Insufficient privileges (Requires Operator or Admin role).");
-      }
-      if (!res.ok) {
-        let message = `Corridor error status: ${res.status}`;
-        try {
-          const errData = await res.json();
-          if (errData?.detail) message = String(errData.detail);
-        } catch {
-          // keep fallback status message
-        }
-        throw new Error(message);
-      }
-      const data = await res.json();
-      if (!Array.isArray(data.path) || data.path.length === 0) {
+      if (!data.path || data.path.length === 0) {
         throw new Error("No valid corridor route found between the selected intersections.");
       }
-      setSuccessMsg(`Green Corridor Path: ${data.path.map((id: number) => `INT-${String.fromCharCode(64 + id)}`).join(" -> ")} activated!`);
-      
-      // Trigger callback in parent to fetch immediately and update the simulation UI
+      setSuccessMsg(
+        `Simulated corridor active: ${data.path.map(formatNodeCode).join(" → ")} (${data.total_travel_time_seconds}s est.)`
+      );
       onOverrideTriggered();
-    } catch (err: any) {
-      setErrorMsg(err.message || "Failed to schedule green corridor pre-clearance.");
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.status === 401) {
+          setErrorMsg("Session expired or unauthorized. Please sign in again.");
+          onRequireLogin?.();
+        } else if (err.status === 403) {
+          setErrorMsg("Forbidden: Requires Traffic Operator or Admin privileges.");
+        } else {
+          setErrorMsg(err.message);
+        }
+      } else {
+        setErrorMsg("Failed to activate simulated green corridor.");
+      }
     } finally {
       setLoading(false);
     }
   };
 
-  const activeNodeName = activePreemption 
-    ? INTERSECTIONS.find(i => i.id === activePreemption.intersection_id)?.name || `INT-${String.fromCharCode(64 + activePreemption.intersection_id)}`
+  const activeNodeName = activePreemption
+    ? INTERSECTIONS.find((i) => i.id === activePreemption.intersection_id)?.name ||
+      formatNodeCode(activePreemption.intersection_id)
     : "";
 
   return (
-    <div className="bg-[#0b1220]/75 border border-slate-800 rounded-xl p-5 flex flex-col gap-4 shadow-xl backdrop-blur-md relative overflow-hidden group">
-      {/* Red Pulse border when active */}
+    <div className="relative flex flex-col gap-4 overflow-hidden rounded-xl border border-slate-800 bg-[#0b1220]/80 p-5 shadow-xl backdrop-blur-md">
       {activePreemption && (
-        <div className="absolute inset-0 border border-rose-500/30 rounded-xl pointer-events-none animate-pulse" />
+        <div className="pointer-events-none absolute inset-0 rounded-xl border border-rose-500/40" />
       )}
-      
-      <div className="absolute top-0 right-0 w-24 h-24 bg-rose-500/5 rounded-full blur-2xl pointer-events-none" />
 
-      <h2 className="text-sm font-semibold tracking-wider font-mono text-slate-300 flex items-center gap-2 border-b border-slate-800 pb-3 uppercase">
-        <Flame className={`w-4 h-4 ${activePreemption ? "text-rose-500 animate-bounce" : "text-amber-500"}`} />
-        Emergency preemption system
-      </h2>
+      <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+        <h2 className="flex items-center gap-2 font-mono text-sm font-semibold uppercase tracking-wider text-slate-200">
+          <Flame
+            className={`h-4 w-4 ${activePreemption ? "text-rose-400" : "text-amber-400"}`}
+            aria-hidden="true"
+          />
+          Emergency Corridor (Sim)
+        </h2>
+        <span className="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-0.5 font-mono text-[9px] font-semibold uppercase text-amber-300">
+          Simulation
+        </span>
+      </div>
 
-      {/* Notification HUD Panel when active */}
       {activePreemption ? (
-        <div className="bg-rose-950/10 border border-rose-900/30 rounded-lg p-4 flex flex-col gap-3">
-          <div className="flex items-center gap-2 text-rose-500 font-bold bg-rose-500/5 border border-rose-500/20 px-3 py-1.5 rounded animate-pulse">
-            <AlertTriangle className="w-4 h-4 flex-shrink-0 animate-bounce" />
-            <span className="text-xs font-mono tracking-widest">⚠️ EMERGENCY PREEMPTION ACTIVE</span>
+        <div className="flex flex-col gap-3 rounded-lg border border-rose-900/50 bg-rose-950/20 p-4">
+          <div className="flex items-center gap-2 rounded border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 font-mono text-xs font-bold text-rose-300">
+            <AlertTriangle className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+            <span>SIMULATED PREEMPTION ACTIVE</span>
           </div>
 
-          <div className="grid grid-cols-2 gap-3.5 text-[10px] font-mono text-slate-400 border-t border-rose-950/40 pt-3">
+          <div className="grid grid-cols-2 gap-3 border-t border-rose-950/50 pt-3 font-mono text-[10px]">
             <div className="flex flex-col gap-0.5">
-              <span className="text-slate-500 text-[8px] uppercase">Vehicle Type</span>
-              <span className="font-bold text-white text-xs">{activePreemption.vehicle_type}</span>
+              <span className="text-[9px] uppercase text-slate-400">Vehicle</span>
+              <span className="text-xs font-bold text-white">{activePreemption.vehicle_type}</span>
             </div>
             <div className="flex flex-col gap-0.5">
-              <span className="text-slate-500 text-[8px] uppercase">Active Node</span>
-              <span className="font-bold text-slate-200 truncate">{activeNodeName}</span>
+              <span className="text-[9px] uppercase text-slate-400">Origin Node</span>
+              <span className="truncate font-bold text-slate-200">{activeNodeName}</span>
             </div>
             <div className="flex flex-col gap-0.5">
-              <span className="text-slate-500 text-[8px] uppercase">Target Green Lane</span>
+              <span className="text-[9px] uppercase text-slate-400">Target Lane</span>
               <span className="font-bold text-emerald-400">{activePreemption.lane}</span>
             </div>
             <div className="flex flex-col gap-0.5">
-              <span className="text-slate-500 text-[8px] uppercase">Corridor Speed</span>
-              <span className="font-bold text-rose-400">45 mph (Override)</span>
+              <span className="text-[9px] uppercase text-slate-400">Triggered By</span>
+              <span className="truncate font-bold text-slate-200">
+                {activePreemption.triggered_by || "Operator"}
+              </span>
             </div>
           </div>
 
-          {greenCorridorPath && (
-            <div className="text-[10px] font-mono text-slate-400 bg-slate-950/40 border border-slate-900 p-2.5 rounded-md mt-1">
-              <div className="text-slate-500 text-[8px] uppercase font-semibold mb-1">Target Corridor Path</div>
-              <div className="flex items-center gap-1.5 text-emerald-400 font-bold">
+          {greenCorridorPath && greenCorridorPath.length > 0 && (
+            <div className="rounded-md border border-slate-800 bg-slate-950/60 p-2.5 font-mono text-[10px]">
+              <div className="mb-1 text-[9px] font-semibold uppercase text-slate-400">
+                Active Route Sequence
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 font-bold text-emerald-400">
                 {greenCorridorPath.map((id, index) => (
-                  <React.Fragment key={id}>
-                    <span>INT-{String.fromCharCode(64 + id)}</span>
-                    {index < greenCorridorPath.length - 1 && <span className="text-slate-600 font-sans">→</span>}
+                  <React.Fragment key={`${id}-${index}`}>
+                    <span className="rounded border border-emerald-500/30 bg-emerald-950/40 px-1.5 py-0.5">
+                      {formatNodeCode(id)}
+                    </span>
+                    {index < greenCorridorPath.length - 1 && (
+                      <span className="text-slate-500" aria-hidden="true">
+                        →
+                      </span>
+                    )}
                   </React.Fragment>
                 ))}
               </div>
@@ -151,43 +167,72 @@ export default function EmergencyControlCenter({
           )}
         </div>
       ) : (
-        <div className="bg-slate-950/40 border border-slate-900/60 rounded-lg p-4 flex flex-col gap-2 items-center text-center py-6 text-slate-500">
-          <ShieldCheck className="w-8 h-8 text-emerald-600/50 mb-1" />
-          <span className="text-xs font-mono font-bold uppercase text-emerald-500/70">System Failsafe Secured</span>
-          <span className="text-[10px] font-mono leading-relaxed max-w-[220px] mt-0.5">No active emergency vehicle preemption detected. Scanning grid loops...</span>
+        <div className="flex flex-col items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-950/40 p-4 py-6 text-center text-slate-400">
+          <ShieldCheck className="h-8 w-8 text-emerald-500/70" aria-hidden="true" />
+          <span className="font-mono text-xs font-bold uppercase text-emerald-400">
+            No Active Override
+          </span>
+          <span className="max-w-[240px] font-mono text-[10px] leading-relaxed">
+            Database-backed corridor simulation is idle. Not connected to physical traffic hardware.
+          </span>
         </div>
       )}
 
-      {/* Manual Override Form */}
-      <div className="flex flex-col gap-3 mt-1.5">
-        <span className="text-[10px] font-mono text-slate-400 uppercase tracking-wider font-semibold">
-          Manual Corridor Preemption Override
+      <div className="flex flex-col gap-3">
+        <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+          Activate Simulated Corridor
         </span>
+
+        <div className="flex flex-col gap-1">
+          <label htmlFor="corridor-vehicle" className="font-mono text-[9px] uppercase text-slate-400">
+            Emergency Vehicle Type
+          </label>
+          <select
+            id="corridor-vehicle"
+            value={vehicleType}
+            onChange={(e) => setVehicleType(e.target.value)}
+            className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-rose-500 focus:outline-none"
+          >
+            {VEHICLE_TYPES.map((type) => (
+              <option key={type} value={type}>
+                {type}
+              </option>
+            ))}
+          </select>
+        </div>
+
         <div className="grid grid-cols-2 gap-2">
           <div className="flex flex-col gap-1">
-            <span className="text-[8px] font-mono text-slate-500 uppercase">Start intersection</span>
+            <label htmlFor="corridor-start" className="font-mono text-[9px] uppercase text-slate-400">
+              Start Node
+            </label>
             <select
+              id="corridor-start"
               value={startNode}
               onChange={(e) => setStartNode(Number(e.target.value))}
-              className="bg-slate-950 border border-slate-800 text-slate-300 rounded px-2.5 py-1.5 outline-none focus:border-rose-500/40 text-[11px] font-mono"
+              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-rose-500 focus:outline-none"
             >
               {INTERSECTIONS.map((node) => (
                 <option key={node.id} value={node.id}>
-                  {`INT-${String.fromCharCode(64 + node.id)}`}
+                  {formatNodeCode(node.id)}
                 </option>
               ))}
             </select>
           </div>
+
           <div className="flex flex-col gap-1">
-            <span className="text-[8px] font-mono text-slate-500 uppercase">Dest intersection</span>
+            <label htmlFor="corridor-end" className="font-mono text-[9px] uppercase text-slate-400">
+              Destination Node
+            </label>
             <select
+              id="corridor-end"
               value={endNode}
               onChange={(e) => setEndNode(Number(e.target.value))}
-              className="bg-slate-950 border border-slate-800 text-slate-300 rounded px-2.5 py-1.5 outline-none focus:border-rose-500/40 text-[11px] font-mono"
+              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-rose-500 focus:outline-none"
             >
               {INTERSECTIONS.map((node) => (
                 <option key={node.id} value={node.id}>
-                  {`INT-${String.fromCharCode(64 + node.id)}`}
+                  {formatNodeCode(node.id)}
                 </option>
               ))}
             </select>
@@ -195,31 +240,38 @@ export default function EmergencyControlCenter({
         </div>
 
         <button
+          type="button"
           onClick={handleManualOverride}
           disabled={loading}
-          className="w-full py-2 bg-gradient-to-r from-rose-600 to-amber-600 hover:from-rose-500 hover:to-amber-500 disabled:from-slate-900 disabled:to-slate-900 text-white disabled:text-slate-600 font-bold border border-rose-500/20 disabled:border-slate-800 rounded-lg shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-1.5 text-xs font-mono"
+          className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-gradient-to-r from-rose-600 to-amber-600 py-2.5 font-mono text-xs font-bold text-white shadow-md transition-colors hover:from-rose-500 hover:to-amber-500 disabled:cursor-not-allowed disabled:opacity-60"
         >
           {loading ? (
             <>
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              <span>ACTIVATING PATH...</span>
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              <span>ACTIVATING...</span>
             </>
           ) : (
             <>
-              <Send className="w-3.5 h-3.5" />
-              <span>FORCE-CLEAR CORRIDOR</span>
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>ACTIVATE CORRIDOR (SIM)</span>
             </>
           )}
         </button>
 
         {successMsg && (
-          <div className="text-[10px] text-emerald-400 font-mono bg-emerald-950/20 border border-emerald-900/30 p-2 rounded text-center">
+          <div
+            role="status"
+            className="rounded border border-emerald-800/60 bg-emerald-950/30 p-2 text-center font-mono text-[10px] text-emerald-300"
+          >
             {successMsg}
           </div>
         )}
 
         {errorMsg && (
-          <div className="text-[10px] text-rose-400 font-mono bg-rose-950/20 border border-rose-900/30 p-2 rounded text-center">
+          <div
+            role="alert"
+            className="rounded border border-rose-800/60 bg-rose-950/30 p-2 text-center font-mono text-[10px] text-rose-300"
+          >
             {errorMsg}
           </div>
         )}

@@ -1,12 +1,29 @@
 import "./globals.css";
-import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import type { Metadata, Viewport } from "next";
+import { Inter, JetBrains_Mono } from "next/font/google";
 
-const inter = Inter({ subsets: ["latin"] });
+const inter = Inter({
+  subsets: ["latin"],
+  variable: "--font-inter",
+  display: "swap",
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  variable: "--font-mono",
+  display: "swap",
+});
 
 export const metadata: Metadata = {
-  title: "AeroMind Traffic Center — Intelligent Command Center",
-  description: "AeroMind Traffic Center: AI-powered Smart City real-time traffic monitoring, adaptive signal control, YOLOv8 object detection, and emergency green corridor management.",
+  title: "AeroMind Traffic Center — Traffic Analytics & Simulation Dashboard",
+  description:
+    "Full-stack traffic analytics platform with adaptive signal simulation, optional YOLOv8 video detection, congestion forecasting, and RBAC-protected green corridor simulations.",
+};
+
+export const viewport: Viewport = {
+  themeColor: "#070b13",
+  width: "device-width",
+  initialScale: 1,
 };
 
 export default function RootLayout({
@@ -15,8 +32,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className="dark bg-[#090d16] text-[#f9fafb]">
-      <body className={`${inter.className} min-h-screen overflow-x-hidden antialiased`}>
+    <html
+      lang="en"
+      className={`dark ${inter.variable} ${jetbrainsMono.variable} bg-[#070b13] text-slate-100`}
+    >
+      <body className="min-h-screen overflow-x-hidden font-sans antialiased">
         {children}
       </body>
     </html>

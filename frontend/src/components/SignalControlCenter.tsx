@@ -1,180 +1,220 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
-import { Radio, RefreshCw, AlertTriangle, ShieldCheck } from "lucide-react";
-import { API_BASE_URL } from "@/lib/config";
+import React, { useCallback, useEffect, useState } from "react";
+import { AlertTriangle, Radio, RefreshCw, ShieldCheck, Siren } from "lucide-react";
+import { DataSource, LaneData, api, getDataSourceLabel } from "@/lib/api";
 
-interface LaneData {
-  lane_name: string;
-  density: number;
-  vehicle_count: number;
-  waiting_time: number;
-  historical_traffic: number;
-  priority_score: number;
-}
+const INTERSECTION_OPTIONS = [
+  { id: 1, label: "INT-A" },
+  { id: 2, label: "INT-B" },
+  { id: 3, label: "INT-C" },
+  { id: 4, label: "INT-D" },
+  { id: 5, label: "INT-E" },
+  { id: 6, label: "INT-F" },
+];
 
 export default function SignalControlCenter() {
+  const [selectedId, setSelectedId] = useState<number>(1);
   const [activeLane, setActiveLane] = useState<string>("Northbound (L1)");
   const [timeLeft, setTimeLeft] = useState<number>(30);
-  const [lanes, setLanes] = useState<Record<string, LaneData>>({
-    "Northbound (L1)": { lane_name: "Northbound (L1)", density: 35.0, vehicle_count: 8, waiting_time: 45.0, historical_traffic: 12.0, priority_score: 30.0 },
-    "Southbound (L2)": { lane_name: "Southbound (L2)", density: 25.0, vehicle_count: 5, waiting_time: 20.0, historical_traffic: 10.0, priority_score: 20.0 },
-    "Eastbound (L3)": { lane_name: "Eastbound (L3)", density: 45.0, vehicle_count: 12, waiting_time: 60.0, historical_traffic: 15.0, priority_score: 40.0 },
-    "Westbound (L4)": { lane_name: "Westbound (L4)", density: 15.0, vehicle_count: 3, waiting_time: 10.0, historical_traffic: 8.0, priority_score: 12.0 },
-  });
-  const [loading, setLoading] = useState<boolean>(false);
+  const [cycleDuration, setCycleDuration] = useState<number>(60);
+  const [lanes, setLanes] = useState<Record<string, LaneData>>({});
+  const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [intersectionName, setIntersectionName] = useState<string>("Intersection A (Broadway & 42nd)");
-  
-  const fetchSignalState = useCallback(async () => {
+  const [intersectionName, setIntersectionName] = useState<string>("Intersection A");
+  const [overrideActive, setOverrideActive] = useState<boolean>(false);
+  const [overrideVehicle, setOverrideVehicle] = useState<string | null>(null);
+  const [dataSource, setDataSource] = useState<DataSource>("insufficient_data");
+  const [note, setNote] = useState<string>(
+    "Simulated recommendation only; not connected to live signal hardware."
+  );
+
+  const fetchSignalState = useCallback(async (id: number) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/intersections/1/signal-state`);
-      if (!res.ok) {
-        throw new Error(`Failed to query signal intelligence: ${res.status}`);
-      }
-      const data = await res.json();
+      const data = await api.signalState(id);
       setIntersectionName(data.intersection_name);
       setActiveLane(data.current_green_lane);
       setTimeLeft(data.green_time_seconds);
-      
-      const mappedLanes: Record<string, LaneData> = {};
-      data.lanes.forEach((lane: LaneData) => {
-        mappedLanes[lane.lane_name] = lane;
+      setCycleDuration(Math.max(15, data.green_time_seconds));
+      setOverrideActive(data.override_active);
+      setOverrideVehicle(data.override_vehicle_type);
+      setDataSource(data.data_source);
+      setNote(data.recommendation_note);
+
+      const mapped: Record<string, LaneData> = {};
+      data.lanes.forEach((lane) => {
+        mapped[lane.lane_name] = lane;
       });
-      setLanes(mappedLanes);
+      setLanes(mapped);
     } catch (err: any) {
-      setError(err.message || "Endpoint unreachable");
+      setError(err?.message || "Unable to reach signal recommendation endpoint.");
     } finally {
       setLoading(false);
     }
   }, []);
 
-  // Initial fetch on mount
   useEffect(() => {
-    fetchSignalState();
-  }, [fetchSignalState]);
+    fetchSignalState(selectedId);
+  }, [selectedId, fetchSignalState]);
 
-  // Countdown tick paused when loading or errored (prevents 1s retry storms)
   useEffect(() => {
     if (loading || error) return;
-
     const timer = setInterval(() => {
       setTimeLeft((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
-
     return () => clearInterval(timer);
   }, [loading, error]);
 
-  // Trigger refresh when countdown hits 0 (side effect outside state updater)
   useEffect(() => {
     if (timeLeft === 0 && !loading && !error) {
-      fetchSignalState();
+      fetchSignalState(selectedId);
     }
-  }, [timeLeft, loading, error, fetchSignalState]);
+  }, [timeLeft, loading, error, selectedId, fetchSignalState]);
 
   const getLightState = (laneName: string) => {
-    const isActive = activeLane === laneName;
-    if (!isActive) {
+    if (activeLane !== laneName) {
       return { red: true, yellow: false, green: false };
     }
-    // If active and time left is less than 4 seconds, show yellow (transition phase)
     if (timeLeft <= 3 && timeLeft > 0) {
       return { red: false, yellow: true, green: false };
     }
     return { red: false, yellow: false, green: true };
   };
 
+  const progress = Math.max(0, Math.min(1, timeLeft / Math.max(1, cycleDuration)));
+  const circumference = 251.2;
+
   return (
-    <div className="bg-[#0b1220]/75 border border-slate-800 rounded-xl p-5 flex flex-col gap-4 shadow-xl backdrop-blur-md relative overflow-hidden group">
-      {/* Decorative pulse glow */}
-      <div className="absolute top-0 left-0 w-24 h-24 bg-emerald-500/5 rounded-full blur-2xl group-hover:bg-emerald-500/10 transition-all duration-500" />
-      
-      {/* Header */}
-      <div className="flex justify-between items-center border-b border-slate-800/80 pb-3">
+    <div className="relative flex flex-col gap-4 overflow-hidden rounded-xl border border-slate-800 bg-[#0b1220]/80 p-5 shadow-xl backdrop-blur-md">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800/80 pb-3">
         <div>
-          <h2 className="text-sm font-semibold tracking-wider font-mono text-slate-300 flex items-center gap-2 uppercase">
-            <Radio className="w-4 h-4 text-emerald-400 animate-pulse" /> Adaptive Signal HUD
+          <h2 className="flex items-center gap-2 font-mono text-sm font-semibold uppercase tracking-wider text-slate-200">
+            <Radio className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+            Adaptive Signal Simulation
           </h2>
-          <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-            {intersectionName.toUpperCase()} {"//"} ACTIVE CYCLE
+          <p className="mt-0.5 font-mono text-[10px] text-slate-400">
+            {intersectionName.toUpperCase()} {"//"} {getDataSourceLabel(dataSource, dataSource !== "yolo")}
           </p>
         </div>
-        <button
-          onClick={fetchSignalState}
-          disabled={loading}
-          className="p-1.5 bg-slate-800 hover:bg-slate-700 disabled:bg-slate-900 border border-slate-700 hover:border-slate-600 disabled:border-slate-800 text-slate-300 disabled:text-slate-600 rounded transition-all flex items-center gap-1 text-[10px] font-mono"
-        >
-          <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
-          RE-EVALUATE
-        </button>
+
+        <div className="flex items-center gap-2">
+          <label htmlFor="signal-intersection" className="sr-only">
+            Select intersection for signal recommendation
+          </label>
+          <select
+            id="signal-intersection"
+            value={selectedId}
+            onChange={(e) => setSelectedId(Number(e.target.value))}
+            className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-200 focus:border-emerald-500 focus:outline-none"
+          >
+            {INTERSECTION_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => fetchSignalState(selectedId)}
+            disabled={loading}
+            className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 font-mono text-[10px] text-slate-200 transition-colors hover:border-slate-600 hover:bg-slate-700 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+            Refresh
+          </button>
+        </div>
       </div>
 
-      {/* Junction Layout Section */}
-      <div className="flex-1 flex flex-col items-center justify-center py-2 relative min-h-[290px]">
-        {/* Error overlay */}
+      {overrideActive && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 font-mono text-[10px] font-semibold text-rose-200"
+        >
+          <Siren className="h-3.5 w-3.5 flex-shrink-0 text-rose-400" aria-hidden="true" />
+          <span>
+            Simulated override active{overrideVehicle ? `: ${overrideVehicle}` : ""} ({activeLane})
+          </span>
+        </div>
+      )}
+
+      <div className="relative flex min-h-[270px] flex-1 flex-col items-center justify-center py-2">
         {error && (
-          <div className="absolute inset-0 bg-slate-950/90 rounded-lg flex flex-col items-center justify-center p-4 text-center z-20 font-mono text-[11px]">
-            <AlertTriangle className="w-8 h-8 text-rose-500 mb-2 animate-bounce" />
-            <span className="text-rose-400 font-bold uppercase">Signal Communications Interrupted</span>
-            <p className="text-slate-500 mt-1">{error}</p>
+          <div
+            role="alert"
+            className="absolute inset-0 z-20 flex flex-col items-center justify-center rounded-lg bg-slate-950/95 p-4 text-center font-mono text-[11px]"
+          >
+            <AlertTriangle className="mb-2 h-7 w-7 text-rose-500" aria-hidden="true" />
+            <span className="font-bold uppercase text-rose-300">Signal Feed Interrupted</span>
+            <p className="mt-1 max-w-[260px] text-slate-400">{error}</p>
             <button
-              onClick={fetchSignalState}
-              className="mt-3 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-emerald-400 rounded-md transition-all font-semibold"
+              type="button"
+              onClick={() => fetchSignalState(selectedId)}
+              className="mt-3 rounded-md border border-slate-700 bg-slate-900 px-3.5 py-1.5 font-semibold text-emerald-400 transition-colors hover:bg-slate-800"
             >
-              RECONNECT SYSTEM
+              Retry Connection
             </button>
           </div>
         )}
 
-        {/* Junction Road Visual Grid Layout (3x3 grid) */}
-        <div className="grid grid-cols-3 gap-x-2 gap-y-4 w-full max-w-[320px] items-center justify-items-center relative">
-          
-          {/* Row 1: empty, NORTH, empty */}
+        <div className="relative grid w-full max-w-[320px] grid-cols-3 items-center justify-items-center gap-x-2 gap-y-4">
           <div />
           <LaneLightWidget
             direction="NORTH"
             data={lanes["Northbound (L1)"]}
             lightState={getLightState("Northbound (L1)")}
+            overrideActive={overrideActive}
           />
           <div />
 
-          {/* Row 2: WEST, TIMER, EAST */}
           <LaneLightWidget
             direction="WEST"
             data={lanes["Westbound (L4)"]}
             lightState={getLightState("Westbound (L4)")}
+            overrideActive={overrideActive}
           />
-          
-          {/* Central Timer Widget */}
-          <div className="relative flex items-center justify-center w-24 h-24 rounded-full border border-slate-800 bg-slate-950/60 shadow-[0_0_20px_rgba(0,0,0,0.6)]">
-            {/* SVG circle track */}
-            <svg className="absolute inset-0 w-full h-full transform -rotate-90">
+
+          <div
+            className="relative flex h-24 w-24 items-center justify-center rounded-full border border-slate-800 bg-slate-950/70 shadow-lg"
+            aria-label={`Recommended green phase timer: ${timeLeft} seconds remaining`}
+          >
+            <svg className="absolute inset-0 h-full w-full -rotate-90" viewBox="0 0 96 96">
               <circle
                 cx="48"
                 cy="48"
                 r="40"
-                className="stroke-slate-900/60 fill-none"
+                className="fill-none stroke-slate-900"
                 strokeWidth="4"
               />
               <circle
                 cx="48"
                 cy="48"
                 r="40"
-                className={`fill-none transition-all duration-1000 ${
-                  timeLeft <= 3 ? "stroke-amber-500/80 shadow-amber-500/10" : "stroke-emerald-500/80 shadow-emerald-500/10"
+                className={`fill-none transition-all duration-700 ${
+                  overrideActive
+                    ? "stroke-rose-500"
+                    : timeLeft <= 3
+                    ? "stroke-amber-400"
+                    : "stroke-emerald-500"
                 }`}
                 strokeWidth="4"
-                strokeDasharray="251.2"
-                strokeDashoffset={251.2 - (251.2 * Math.min(timeLeft, 60)) / 60}
+                strokeDasharray={circumference}
+                strokeDashoffset={circumference * (1 - progress)}
               />
             </svg>
             <div className="flex flex-col items-center justify-center font-mono">
-              <span className={`text-2xl font-bold leading-none tracking-tight ${timeLeft <= 3 ? "text-amber-400 animate-pulse" : "text-white"}`}>
+              <span
+                className={`text-2xl font-bold leading-none tracking-tight ${
+                  timeLeft <= 3 ? "text-amber-300" : "text-white"
+                }`}
+              >
                 {timeLeft}s
               </span>
-              <span className="text-[7px] text-slate-500 mt-1 uppercase font-semibold">Active Secs</span>
+              <span className="mt-1 text-[8px] font-semibold uppercase text-slate-400">
+                Simulated
+              </span>
             </div>
           </div>
 
@@ -182,27 +222,29 @@ export default function SignalControlCenter() {
             direction="EAST"
             data={lanes["Eastbound (L3)"]}
             lightState={getLightState("Eastbound (L3)")}
+            overrideActive={overrideActive}
           />
 
-          {/* Row 3: empty, SOUTH, empty */}
           <div />
           <LaneLightWidget
             direction="SOUTH"
             data={lanes["Southbound (L2)"]}
             lightState={getLightState("Southbound (L2)")}
+            overrideActive={overrideActive}
           />
           <div />
-
         </div>
       </div>
 
-      {/* Footer statistics bar */}
-      <div className="flex justify-between items-center text-[9px] font-mono text-slate-500 border-t border-slate-900 pt-3">
-        <div className="flex items-center gap-1 text-emerald-500/70">
-          <ShieldCheck className="w-3.5 h-3.5" />
-          <span>CYBERNETIC_FAILSAFE: ACTIVE</span>
+      <div className="flex flex-col gap-1 border-t border-slate-800/80 pt-3 font-mono text-[10px] text-slate-400">
+        <div className="flex items-center justify-between">
+          <span className="flex items-center gap-1 text-emerald-400">
+            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            SIMULATED ADVISORY
+          </span>
+          <span>15–60s BOUNDS</span>
         </div>
-        <span>CYCLE_INTERVAL: DYNAMIC</span>
+        <p className="text-[10px] leading-relaxed text-slate-400">{note}</p>
       </div>
     </div>
   );
@@ -212,46 +254,49 @@ interface WidgetProps {
   direction: "NORTH" | "SOUTH" | "EAST" | "WEST";
   data?: LaneData;
   lightState: { red: boolean; yellow: boolean; green: boolean };
+  overrideActive: boolean;
 }
 
-function LaneLightWidget({ direction, data, lightState }: WidgetProps) {
+function LaneLightWidget({ direction, data, lightState, overrideActive }: WidgetProps) {
   return (
-    <div className="flex flex-col items-center gap-1.5 w-full">
-      {/* Compact Traffic Light Housing */}
-      <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800 shadow-[0_4px_12px_rgba(0,0,0,0.6)] flex flex-col gap-2 items-center w-12">
-        {/* Red light */}
+    <div className="flex w-full flex-col items-center gap-1.5">
+      <div
+        className="flex w-12 flex-col items-center gap-2 rounded-xl border border-slate-800 bg-slate-950 p-2.5 shadow-md"
+        aria-label={`${direction} signal: ${lightState.green ? "Green" : lightState.yellow ? "Yellow" : "Red"}`}
+      >
         <div
-          className={`w-4 h-4 rounded-full transition-all duration-300 ${
+          className={`h-4 w-4 rounded-full transition-colors ${
             lightState.red
-              ? "bg-rose-500 border border-rose-400 shadow-[0_0_12px_rgba(239,68,68,0.8)]"
-              : "bg-rose-950/30 border border-rose-900/40"
+              ? "border border-rose-400 bg-rose-500 shadow-[0_0_10px_rgba(239,68,68,0.7)]"
+              : "border border-rose-900/50 bg-rose-950/30"
           }`}
         />
-        {/* Yellow light */}
         <div
-          className={`w-4 h-4 rounded-full transition-all duration-300 ${
+          className={`h-4 w-4 rounded-full transition-colors ${
             lightState.yellow
-              ? "bg-amber-400 border border-amber-300 shadow-[0_0_12px_rgba(251,191,36,0.8)] animate-pulse"
-              : "bg-amber-950/20 border border-amber-900/20"
+              ? "border border-amber-300 bg-amber-400 shadow-[0_0_10px_rgba(251,191,36,0.7)]"
+              : "border border-amber-900/30 bg-amber-950/20"
           }`}
         />
-        {/* Green light */}
         <div
-          className={`w-4 h-4 rounded-full transition-all duration-300 ${
+          className={`h-4 w-4 rounded-full transition-colors ${
             lightState.green
-              ? `bg-emerald-500 border border-emerald-400 shadow-[0_0_12px_rgba(16,185,129,0.8)] ${
-                  (data?.priority_score ?? 0) >= 900.0 ? "animate-strobe" : ""
+              ? `border border-emerald-300 bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.7)] ${
+                  overrideActive && (data?.priority_score ?? 0) >= 900 ? "animate-strobe" : ""
                 }`
-              : "bg-emerald-950/30 border border-emerald-900/40"
+              : "border border-emerald-900/50 bg-emerald-950/30"
           }`}
         />
       </div>
 
-      {/* Info labels */}
-      <div className="flex flex-col items-center text-center font-mono select-none">
-        <span className="text-[8px] font-bold text-slate-400 leading-none">{direction}</span>
-        <span className="text-[7px] text-slate-500 mt-1">Score: {data?.priority_score || 0}</span>
-        <span className="text-[6px] text-slate-600">D: {data?.density || 0}% // V: {data?.vehicle_count || 0}</span>
+      <div className="flex flex-col items-center text-center font-mono">
+        <span className="text-[9px] font-bold leading-none text-slate-300">{direction}</span>
+        <span className="mt-1 text-[8px] text-slate-400">
+          Score: {data ? data.priority_score.toFixed(1) : "—"}
+        </span>
+        <span className="text-[8px] text-slate-400">
+          D: {data ? `${data.density}%` : "—"} · V: {data ? data.vehicle_count : "—"}
+        </span>
       </div>
     </div>
   );
