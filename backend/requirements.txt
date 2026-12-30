@@ -1,16 +1,19 @@
---extra-index-url https://download.pytorch.org/whl/cpu
-torch
-torchvision
-fastapi==0.110.0
-uvicorn==0.28.0
-pydantic==2.6.4
-ultralytics==8.1.24
-opencv-python-headless==4.9.0.80
-pymysql==1.1.0
-psycopg2-binary==2.9.9
-sqlalchemy==2.0.28
-pyjwt==2.8.0
-cryptography==42.0.5
+# Core API dependencies (lean footprint for cloud/serverless deployments and CI)
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+pydantic==2.10.3
+pydantic-settings==2.6.1
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+pyjwt==2.10.1
+python-multipart==0.0.19
 numpy==1.26.4
-pydantic-settings==2.2.1
-python-multipart==0.0.9
+
+# Heavy optional AI/CV dependencies (torch, torchvision, ultralytics,
+# opencv-python-headless) are intentionally separated out of core API installs
+# to keep Docker/Render/Vercel builds fast and within serverless size limits.
+# Install them from requirements-ai.txt when ENABLE_AI_DETECTION=true.
+#
+# Removed unused core packages:
+# - pymysql (PostgreSQL/SQLite only)
+# - cryptography (not required for HS256 JWT)
