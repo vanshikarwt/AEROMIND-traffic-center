@@ -1,148 +1,220 @@
-import numpy as np
-import cv2
 import math
-from typing import List, Dict, Any, Union, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+try:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    _HAS_CV2 = True
+except ImportError:
+    cv2 = None
+    np = None
+    _HAS_CV2 = False
+
+BoundingBoxInput = Union[Dict[str, Any], List[float], Tuple[float, ...]]
+
+
+def _extract_box_coords(bbox: BoundingBoxInput) -> Optional[Tuple[float, float, float, float]]:
+    """Extract and normalize (x1, y1, x2, y2) coordinates from a supported bbox representation."""
+    coords: Any = None
+    if isinstance(bbox, dict):
+        if "box" in bbox:
+            coords = bbox["box"]
+        elif "bbox" in bbox:
+            coords = bbox["bbox"]
+        elif all(k in bbox for k in ("x1", "y1", "x2", "y2")):
+            coords = (bbox["x1"], bbox["y1"], bbox["x2"], bbox["y2"])
+    elif isinstance(bbox, (list, tuple)):
+        coords = bbox
+
+    if not coords or len(coords) < 4:
+        return None
+
+    try:
+        x1, y1, x2, y2 = (float(c) for c in coords[:4])
+    except (TypeError, ValueError):
+        return None
+
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        return None
+
+    # Normalize inverted bounding box corners
+    return min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+
+
+def _normalize_polygon(lane_polygon: Sequence[Sequence[float]]) -> List[Tuple[float, float]]:
+    if not lane_polygon or len(lane_polygon) < 3:
+        return []
+    points: List[Tuple[float, float]] = []
+    for pt in lane_polygon:
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            return []
+        try:
+            x, y = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError):
+            return []
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return []
+        points.append((x, y))
+    return points
+
+
+def _polygon_area_shoelace(points: List[Tuple[float, float]]) -> float:
+    area = 0.0
+    n = len(points)
+    for i in range(n):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % n]
+        area += x1 * y2 - x2 * y1
+    return abs(area) * 0.5
+
+
+def _point_on_segment(
+    px: float,
+    py: float,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    eps: float = 1e-9,
+) -> bool:
+    cross = abs((py - y1) * (x2 - x1) - (px - x1) * (y2 - y1))
+    if cross > eps * max(1.0, abs(x2 - x1) + abs(y2 - y1)):
+        return False
+    return (
+        min(x1, x2) - eps <= px <= max(x1, x2) + eps
+        and min(y1, y2) - eps <= py <= max(y1, y2) + eps
+    )
+
+
+def _point_in_polygon_fallback(point: Tuple[float, float], points: List[Tuple[float, float]]) -> bool:
+    px, py = point
+    inside = False
+    n = len(points)
+    for i in range(n):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % n]
+        if _point_on_segment(px, py, x1, y1, x2, y2):
+            return True
+        if (y1 > py) != (y2 > py):
+            intersect_x = (x2 - x1) * (py - y1) / (y2 - y1) + x1
+            if px < intersect_x:
+                inside = not inside
+    return inside
+
+
+def _polygon_area(points: List[Tuple[float, float]]) -> float:
+    if _HAS_CV2:
+        poly_np = np.array(points, dtype=np.float32)
+        return abs(float(cv2.contourArea(poly_np)))
+    return _polygon_area_shoelace(points)
+
+
+def _is_inside_polygon(point: Tuple[float, float], points: List[Tuple[float, float]]) -> bool:
+    if _HAS_CV2:
+        poly_np = np.array(points, dtype=np.float32)
+        return cv2.pointPolygonTest(poly_np, (float(point[0]), float(point[1])), False) >= 0
+    return _point_in_polygon_fallback(point, points)
+
+
+def classify_congestion(density_percentage: float) -> str:
+    """Assign congestion category: Low (<30%), Medium (30%-70%), or Heavy (>70%)."""
+    if density_percentage < 30.0:
+        return "Low"
+    if density_percentage <= 70.0:
+        return "Medium"
+    return "Heavy"
+
 
 def calculate_lane_density(
     frame_width: int,
     frame_height: int,
-    bounding_boxes: List[Dict[str, Any]],
-    lane_polygon: List[List[float]]
+    bounding_boxes: Sequence[BoundingBoxInput],
+    lane_polygon: List[List[float]],
 ) -> Dict[str, Any]:
     """
-    Calculate the traffic density of a lane polygon.
+    Calculate the traffic density of a lane polygon from detected bounding boxes.
 
-    Args:
-        frame_width: Width of the frame.
-        frame_height: Height of the frame.
-        bounding_boxes: A list of dicts, each containing coordinates from YOLO detection.
-                        Could be in formats like {"box": [x1, y1, x2, y2]} or {"x1": x1, ...}.
-        lane_polygon: A list of 4 coordinate pairs [[x1, y1], [x2, y2], [x3, y3], [x4, y4]]
-                      marking the boundaries of a single lane.
-
-    Returns:
-        A dictionary containing: density_percentage, congestion_level, and vehicle_count_in_lane.
+    Uses OpenCV when installed and falls back cleanly to exact pure-Python geometry
+    so core API/tests work without heavy CV dependencies.
     """
-    if not lane_polygon or len(lane_polygon) < 3:
+    points = _normalize_polygon(lane_polygon)
+    if not points:
         return {
             "density_percentage": 0.0,
             "congestion_level": "Low",
-            "vehicle_count_in_lane": 0
+            "vehicle_count_in_lane": 0,
         }
 
-    # Convert lane_polygon to np.float32 for OpenCV functions
-    poly_np = np.array(lane_polygon, dtype=np.float32)
-
-    # Calculate total area of the polygon using cv2.contourArea
-    # Absolute value is taken because contourArea can return negative values depending on orientation
-    polygon_area = abs(float(cv2.contourArea(poly_np)))
-
+    polygon_area = _polygon_area(points)
     vehicle_count_in_lane = 0
     total_vehicle_area = 0.0
 
     for bbox in bounding_boxes:
-        coords = None
-        if isinstance(bbox, dict):
-            if "box" in bbox:
-                coords = bbox["box"]
-            elif "bbox" in bbox:
-                coords = bbox["bbox"]
-            elif all(k in bbox for k in ("x1", "y1", "x2", "y2")):
-                coords = [bbox["x1"], bbox["y1"], bbox["x2"], bbox["y2"]]
-        elif isinstance(bbox, (list, tuple)):
-            # Fallback for list/tuple coordinates for backward compatibility
-            coords = bbox
-
-        if not coords or len(coords) < 4:
+        coords = _extract_box_coords(bbox)
+        if coords is None:
             continue
 
-        x1, y1, x2, y2 = (float(c) for c in coords[:4])
+        x1, y1, x2, y2 = coords
+        if frame_width > 0:
+            x1 = max(0.0, min(x1, float(frame_width)))
+            x2 = max(0.0, min(x2, float(frame_width)))
+        if frame_height > 0:
+            y1 = max(0.0, min(y1, float(frame_height)))
+            y2 = max(0.0, min(y2, float(frame_height)))
 
-        # Calculate bottom-center coordinate of the vehicle box
         x_center = (x1 + x2) / 2.0
-        y_bottom = max(y1, y2)
+        y_bottom = y2
 
-        # Check if the bottom-center point falls inside the lane polygon
-        # cv2.pointPolygonTest returns >= 0 if the point is inside or on the contour
-        inside = cv2.pointPolygonTest(poly_np, (float(x_center), float(y_bottom)), False)
-        if inside >= 0:
+        if _is_inside_polygon((x_center, y_bottom), points):
             vehicle_count_in_lane += 1
-            width = abs(x2 - x1)
-            height = abs(y2 - y1)
-            total_vehicle_area += (width * height)
+            total_vehicle_area += abs(x2 - x1) * abs(y2 - y1)
 
-    if polygon_area > 0:
+    if polygon_area > 0.0:
         density_percentage = (total_vehicle_area / polygon_area) * 100.0
     else:
         density_percentage = 0.0
 
-    # Cap density percentage at 100.0 and keep it non-negative
     density_percentage = min(max(density_percentage, 0.0), 100.0)
 
-    # Assign a congestion level string: 'Low' (<30%), 'Medium' (30%-70%), 'Heavy' (>70%)
-    if density_percentage < 30.0:
-        congestion_level = "Low"
-    elif density_percentage <= 70.0:
-        congestion_level = "Medium"
-    else:
-        congestion_level = "Heavy"
-
     return {
-        "density_percentage": density_percentage,
-        "congestion_level": congestion_level,
-        "vehicle_count_in_lane": vehicle_count_in_lane
+        "density_percentage": round(density_percentage, 4),
+        "congestion_level": classify_congestion(density_percentage),
+        "vehicle_count_in_lane": vehicle_count_in_lane,
     }
 
+
 def estimate_queue_length(
-    bounding_boxes: List[Union[Dict[str, Any], List[float], Tuple[float, ...]]],
-    lane_polygon: List[List[float]]
+    bounding_boxes: Sequence[BoundingBoxInput],
+    lane_polygon: List[List[float]],
 ) -> float:
     """
-    Estimate the queue length of vehicles in the lane polygon.
-
-    Args:
-        bounding_boxes: List of bounding boxes (as dicts or lists/tuples).
-        lane_polygon: List of coordinate points defining the lane boundary.
-
-    Returns:
-        Euclidean distance between the highest and lowest y-coordinate vehicles inside the polygon.
+    Estimate queue length in pixels as the Euclidean distance between the
+    furthest-apart vehicle bottom-centers along the y-axis inside the polygon.
     """
-    if not lane_polygon or len(lane_polygon) < 3:
+    points = _normalize_polygon(lane_polygon)
+    if not points:
         return 0.0
 
-    poly_np = np.array(lane_polygon, dtype=np.float32)
-    vehicles_inside = []
-
+    vehicles_inside: List[Tuple[float, float]] = []
     for bbox in bounding_boxes:
-        coords = None
-        if isinstance(bbox, dict):
-            if "box" in bbox:
-                coords = bbox["box"]
-            elif "bbox" in bbox:
-                coords = bbox["bbox"]
-            elif all(k in bbox for k in ("x1", "y1", "x2", "y2")):
-                coords = [bbox["x1"], bbox["y1"], bbox["x2"], bbox["y2"]]
-        elif isinstance(bbox, (list, tuple)):
-            coords = bbox
-
-        if not coords or len(coords) < 4:
+        coords = _extract_box_coords(bbox)
+        if coords is None:
             continue
 
-        x1, y1, x2, y2 = (float(c) for c in coords[:4])
+        x1, y1, x2, y2 = coords
         x_center = (x1 + x2) / 2.0
-        y_bottom = max(y1, y2)
+        y_bottom = y2
 
-        inside = cv2.pointPolygonTest(poly_np, (float(x_center), float(y_bottom)), False)
-        if inside >= 0:
+        if _is_inside_polygon((x_center, y_bottom), points):
             vehicles_inside.append((x_center, y_bottom))
 
     if len(vehicles_inside) < 2:
         return 0.0
 
-    # Find the vehicles furthest apart along the queue direction
     highest_y_vehicle = max(vehicles_inside, key=lambda pt: pt[1])
     lowest_y_vehicle = min(vehicles_inside, key=lambda pt: pt[1])
 
     dx = highest_y_vehicle[0] - lowest_y_vehicle[0]
     dy = highest_y_vehicle[1] - lowest_y_vehicle[1]
-    return math.sqrt(dx*dx + dy*dy)
+    return math.hypot(dx, dy)
