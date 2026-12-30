@@ -1,171 +1,259 @@
-import cv2
-import numpy as np
-import time
 import logging
-from typing import List
-from sqlalchemy.orm import Session
+import random
+import time
+from typing import Any, Dict, List, Optional
+
+from app.core.config import settings
 from app.core.database import SessionLocal
-from app.models.traffic import TrafficLog, Intersection
+from app.models.traffic import Intersection, TrafficLog
 from app.services.density_engine import calculate_lane_density, estimate_queue_length
 
+try:
+    import cv2  # type: ignore
+
+    _HAS_CV2 = True
+except ImportError:
+    cv2 = None
+    _HAS_CV2 = False
+
 logger = logging.getLogger(__name__)
+
+# COCO vehicle class IDs only (no non-vehicle classes disguised as emergency vehicles)
+VEHICLE_CLASS_IDS = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+
+
+def _load_yolo_model() -> Any:
+    if not settings.ENABLE_AI_DETECTION:
+        return None
+    try:
+        from ultralytics import YOLO  # type: ignore
+
+        return YOLO(settings.YOLO_MODEL_PATH)
+    except Exception as exc:
+        logger.warning("YOLO model unavailable (%s).", exc.__class__.__name__)
+        return None
+
+
+def _generate_simulated_boxes(
+    lane_polygon: List[List[float]],
+    frame_width: int = 640,
+    frame_height: int = 480,
+    min_vehicles: int = 1,
+    max_vehicles: int = 5,
+) -> List[List[float]]:
+    """Generate safely bounded simulated vehicle bounding boxes inside the lane polygon."""
+    xs = [float(pt[0]) for pt in lane_polygon]
+    ys = [float(pt[1]) for pt in lane_polygon]
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
+
+    num_vehicles = random.randint(max(0, min_vehicles), max(min_vehicles, max_vehicles))
+    boxes: List[List[float]] = []
+    for _ in range(num_vehicles):
+        w = random.randint(30, 70)
+        h = random.randint(30, 70)
+        low_x = max(0, int(x_min) - 10)
+        high_x = max(low_x, min(max(0, frame_width - w), int(x_max) - w + 10))
+        low_y = max(0, int(y_min) - 10)
+        high_y = max(low_y, min(max(0, frame_height - h), int(y_max) - h + 10))
+
+        x1 = random.randint(low_x, high_x)
+        y1 = random.randint(low_y, high_y)
+        boxes.append([float(x1), float(y1), float(x1 + w), float(y1 + h)])
+    return boxes
+
+
+def analyze_video_frame(
+    video_path: str,
+    lane_polygon: List[List[float]],
+    allow_simulation: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Analyze the first readable frame of an uploaded video file.
+
+    Returns vehicle bounding boxes along with honest provenance (`data_source`
+    and `is_simulated`). Never silently presents simulated boxes as real AI detections.
+    """
+    if not lane_polygon or len(lane_polygon) < 3:
+        raise ValueError("lane_polygon must contain at least 3 coordinate points.")
+
+    simulate_fallback = settings.SIMULATION_MODE if allow_simulation is None else allow_simulation
+    frame_width = 640
+    frame_height = 480
+
+    model = _load_yolo_model() if _HAS_CV2 else None
+    if model is not None and _HAS_CV2:
+        cap = cv2.VideoCapture(video_path)
+        try:
+            if cap.isOpened():
+                frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
+                frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
+                ret, frame = cap.read()
+                if ret and frame is not None:
+                    results = model(frame, verbose=False)
+                    boxes: List[Dict[str, Any]] = []
+                    for result in results:
+                        for box in result.boxes:
+                            cls_id = int(box.cls[0])
+                            if cls_id in VEHICLE_CLASS_IDS:
+                                xyxy = box.xyxy[0].tolist()
+                                boxes.append({"box": xyxy, "label": VEHICLE_CLASS_IDS[cls_id]})
+                    return {
+                        "frame_width": frame_width,
+                        "frame_height": frame_height,
+                        "bounding_boxes": boxes,
+                        "data_source": "yolo",
+                        "is_simulated": False,
+                    }
+        finally:
+            cap.release()
+
+    if not simulate_fallback:
+        raise RuntimeError(
+            "AI vehicle detection is unavailable (disabled or missing CV/YOLO dependencies) "
+            "and simulation mode is turned off."
+        )
+
+    return {
+        "frame_width": frame_width,
+        "frame_height": frame_height,
+        "bounding_boxes": [
+            {"box": box} for box in _generate_simulated_boxes(lane_polygon, frame_width, frame_height)
+        ],
+        "data_source": "simulated",
+        "is_simulated": True,
+    }
+
+
+def _persist_traffic_log(
+    db: Any,
+    intersection_id: int,
+    frame_width: int,
+    frame_height: int,
+    bounding_boxes: List[Any],
+    lane_polygon: List[List[float]],
+    data_source: str,
+    is_simulated: bool,
+) -> TrafficLog:
+    density_result = calculate_lane_density(
+        frame_width=frame_width,
+        frame_height=frame_height,
+        bounding_boxes=bounding_boxes,
+        lane_polygon=lane_polygon,
+    )
+    queue_length_pixels = estimate_queue_length(bounding_boxes, lane_polygon)
+
+    log = TrafficLog(
+        intersection_id=intersection_id,
+        vehicle_count=density_result["vehicle_count_in_lane"],
+        density=density_result["density_percentage"] / 100.0,
+        density_percentage=density_result["density_percentage"],
+        queue_length_pixels=queue_length_pixels,
+        congestion_level=density_result["congestion_level"],
+        data_source=data_source,
+        is_simulated=is_simulated,
+    )
+    db.add(log)
+    db.commit()
+    return log
+
 
 def run_video_processing(
     intersection_id: int,
     video_path: str,
     lane_polygon: List[List[float]],
-    mock_mode: bool = False
-):
+    mock_mode: bool = False,
+) -> None:
     """
-    Run video processing loop on a video source or mock generator, updating
-    lane density, queue length, and congestion levels.
+    Process a video source (or explicit simulation loop) and save TrafficLog rows
+    with accurate data_source and is_simulated flags.
     """
-    logger.info(f"Initiating video processing job for Intersection ID {intersection_id} (mock_mode={mock_mode})")
-    
     if not lane_polygon or len(lane_polygon) < 3:
-        logger.error("Invalid lane_polygon: must contain at least 3 coordinate points. Aborting.")
+        logger.error("Invalid lane_polygon: at least 3 points required. Aborting.")
         return
 
+    logger.info(
+        "Initiating video processing for intersection_id=%s (mock_mode=%s)",
+        intersection_id,
+        mock_mode,
+    )
+
+    fallback_to_simulation = False
     with SessionLocal() as db:
-        # 1. Verify intersection exists
         intersection = db.query(Intersection).filter(Intersection.id == intersection_id).first()
         if not intersection:
-            logger.error(f"Intersection {intersection_id} not found in database. Aborting.")
+            logger.error("Intersection %s not found. Aborting.", intersection_id)
             return
-            
-        poly_np = np.array(lane_polygon, dtype=np.int32)
-        
-        # 2. Run in mock mode if explicitly requested or if we're simulating a video file
+
         if mock_mode or not video_path:
-            logger.info(f"Running in simulation mode for {intersection.name}")
-            
-            # Simulate 30 frames of traffic updates
+            if not settings.SIMULATION_MODE and not mock_mode:
+                logger.warning("No video path supplied and SIMULATION_MODE is disabled.")
+                return
             for frame_idx in range(30):
-                # Simulated vehicles (0 to 6 vehicles)
-                num_vehicles = np.random.randint(0, 7)
-                bounding_boxes = []
-                
-                # Get bounding box coordinates bounded around the polygon
-                x_min, y_min = poly_np.min(axis=0)
-                x_max, y_max = poly_np.max(axis=0)
-                
-                for _ in range(num_vehicles):
-                    w = int(np.random.randint(30, 70))
-                    h = int(np.random.randint(30, 70))
-                    low_x = max(0, int(x_min) - 20)
-                    high_x = max(low_x + 1, min(640 - w, int(x_max) - w + 20))
-                    low_y = max(0, int(y_min) - 20)
-                    high_y = max(low_y + 1, min(480 - h, int(y_max) - h + 20))
-                    x1 = int(np.random.randint(low_x, high_x))
-                    y1 = int(np.random.randint(low_y, high_y))
-                    bounding_boxes.append([float(x1), float(y1), float(x1 + w), float(y1 + h)])
-                    
-                # Create mock frame
-                frame = np.zeros((480, 640, 3), dtype=np.uint8)
-                
-                # Compute metrics using the density engine
-                frame_height, frame_width = frame.shape[:2]
-                density_result = calculate_lane_density(
-                    frame_width=frame_width,
-                    frame_height=frame_height,
-                    bounding_boxes=bounding_boxes,
-                    lane_polygon=lane_polygon
-                )
-                density_percentage = density_result["density_percentage"]
-                congestion_level = density_result["congestion_level"]
-                verified_count = density_result["vehicle_count_in_lane"]
-                queue_length_pixels = estimate_queue_length(bounding_boxes, lane_polygon)
-                
-                # Commit TrafficLog to DB
-                log = TrafficLog(
+                boxes = _generate_simulated_boxes(lane_polygon, 640, 480, min_vehicles=0, max_vehicles=6)
+                log = _persist_traffic_log(
+                    db=db,
                     intersection_id=intersection_id,
-                    vehicle_count=verified_count,
-                    density=density_percentage / 100.0,
-                    density_percentage=density_percentage,
-                    queue_length_pixels=queue_length_pixels,
-                    congestion_level=congestion_level
+                    frame_width=640,
+                    frame_height=480,
+                    bounding_boxes=boxes,
+                    lane_polygon=lane_polygon,
+                    data_source="simulated",
+                    is_simulated=True,
                 )
-                db.add(log)
-                db.commit()
-                
                 logger.info(
-                    f"Frame {frame_idx + 1}/30 processed: count={verified_count}, "
-                    f"density={density_percentage:.2f}%, queue={queue_length_pixels:.2f}px, "
-                    f"congestion={congestion_level}"
+                    "Simulated frame %s/30: count=%s, density=%.2f%%",
+                    frame_idx + 1,
+                    log.vehicle_count,
+                    log.density_percentage or 0.0,
                 )
                 time.sleep(0.2)
-                
-            logger.info(f"Mock video processing completed successfully for {intersection.name}")
             return
 
-        # 3. Real video processing using YOLOv8
-        fallback_to_mock = False
-        try:
-            from ultralytics import YOLO
-            logger.info("Loading YOLOv8 object detection model...")
-            model = YOLO("yolov8n.pt")
-        except Exception as e:
-            logger.warning(f"Unable to load YOLOv8 model ({e}). Falling back to simulation mode.")
-            fallback_to_mock = True
-
-        if not fallback_to_mock:
-            cap = cv2.VideoCapture(video_path)
-            if not cap.isOpened():
-                logger.error(f"Failed to open video file source: {video_path}")
+        model = _load_yolo_model() if _HAS_CV2 else None
+        if model is None or not _HAS_CV2:
+            if settings.SIMULATION_MODE:
+                logger.warning("CV/YOLO unavailable; falling back to explicitly labeled simulation.")
+                fallback_to_simulation = True
+            else:
+                logger.error("CV/YOLO unavailable and SIMULATION_MODE is disabled. Aborting.")
                 return
+        else:
+            cap = cv2.VideoCapture(video_path)
+            try:
+                if not cap.isOpened():
+                    logger.error("Failed to open video file source: %s", video_path)
+                    return
 
-            frame_count = 0
-            logger.info(f"Starting real video capture processing loop for: {video_path}")
-            
-            while cap.isOpened():
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                    
-                frame_count += 1
-                
-                # Run YOLO detector on current frame
-                # COCO classes: 2 = car, 3 = motorcycle, 5 = bus, 7 = truck
-                results = model(frame, verbose=False)
-                
-                bounding_boxes = []
-                for result in results:
-                    boxes = result.boxes
-                    for box in boxes:
-                        cls = int(box.cls[0])
-                        if cls in [2, 3, 5, 7]:
-                            xyxy = box.xyxy[0].tolist()
-                            bounding_boxes.append(xyxy)
-                
-                # Calculate traffic metrics via our density engine
-                frame_height, frame_width = frame.shape[:2]
-                density_result = calculate_lane_density(
-                    frame_width=frame_width,
-                    frame_height=frame_height,
-                    bounding_boxes=bounding_boxes,
-                    lane_polygon=lane_polygon
-                )
-                density_percentage = density_result["density_percentage"]
-                congestion_level = density_result["congestion_level"]
-                verified_count = density_result["vehicle_count_in_lane"]
-                queue_length_pixels = estimate_queue_length(bounding_boxes, lane_polygon)
-                        
-                # Commit frame metrics to database
-                log = TrafficLog(
-                    intersection_id=intersection_id,
-                    vehicle_count=verified_count,
-                    density=density_percentage / 100.0,
-                    density_percentage=density_percentage,
-                    queue_length_pixels=queue_length_pixels,
-                    congestion_level=congestion_level
-                )
-                db.add(log)
-                db.commit()
-                
-                logger.debug(f"Frame {frame_count} committed: density={density_percentage:.1f}%, queue={queue_length_pixels:.1f}px")
+                frame_count = 0
+                while cap.isOpened():
+                    ret, frame = cap.read()
+                    if not ret:
+                        break
+                    frame_count += 1
+                    results = model(frame, verbose=False)
+                    boxes_detected = []
+                    for result in results:
+                        for box in result.boxes:
+                            cls_id = int(box.cls[0])
+                            if cls_id in VEHICLE_CLASS_IDS:
+                                boxes_detected.append({"box": box.xyxy[0].tolist()})
 
-            cap.release()
-            logger.info(f"Real video processing completed. Total frames processed: {frame_count}")
-            return
+                    frame_height, frame_width = frame.shape[:2]
+                    _persist_traffic_log(
+                        db=db,
+                        intersection_id=intersection_id,
+                        frame_width=frame_width,
+                        frame_height=frame_height,
+                        bounding_boxes=boxes_detected,
+                        lane_polygon=lane_polygon,
+                        data_source="yolo",
+                        is_simulated=False,
+                    )
+                logger.info("YOLO processing finished. Frames processed: %s", frame_count)
+            finally:
+                cap.release()
 
-    run_video_processing(intersection_id, video_path, lane_polygon, mock_mode=True)
+    # Run simulation outside the previous session context (avoids double-close/nested session)
+    if fallback_to_simulation:
+        run_video_processing(intersection_id, video_path, lane_polygon, mock_mode=True)

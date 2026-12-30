@@ -1,119 +1,216 @@
-from typing import Optional
-import numpy as np
-import random
-from datetime import datetime, timedelta
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Sequence
+
 from sqlalchemy.orm import Session
+
+from app.core.config import settings
 from app.models.traffic import TrafficLog as TrafficLogModel
 
-def predict_future_linear(
-    x: np.ndarray,
-    y: np.ndarray,
-    future_steps: np.ndarray,
-    max_value: Optional[float] = None
-) -> np.ndarray:
-    """
-    Perform a simple linear regression fit (y = mx + c) over historical data
-    and extrapolate to predict future values.
-    """
-    n = len(x)
-    if n < 2 or np.allclose(x, x[0]):
-        baseline = float(y[-1]) if n > 0 else 20.0
-        return np.clip(np.full(len(future_steps), baseline), 0, max_value)
-    
-    # Fit line
-    m, c = np.polyfit(x, y, 1)
-    
-    # Predict future steps
-    predictions = m * future_steps + c
-    
-    # Clamp to [0, max_value] (cannot have negative counts or densities > 100%)
-    return np.clip(predictions, 0, max_value)
+METHODOLOGY_LABEL = "ordinary_least_squares_linear_extrapolation"
 
-def generate_traffic_forecasts(db: Session, intersection_id: int) -> dict:
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _clamp(value: float, min_value: float = 0.0, max_value: Optional[float] = None) -> float:
+    if not math.isfinite(value):
+        value = min_value
+    value = max(min_value, value)
+    if max_value is not None:
+        value = min(value, max_value)
+    return value
+
+
+def predict_future_linear(
+    x: Sequence[float],
+    y: Sequence[float],
+    future_steps: Sequence[float],
+    max_value: Optional[float] = None,
+) -> List[float]:
     """
-    Fetch the last 60 minutes of historical traffic log rows,
-    parse the density and vehicle counts using NumPy, and extrapolate
-    future trends for the Next 5, 15, and 30 minutes.
+    Perform ordinary least-squares linear regression (y = m*x + c) and extrapolate
+    to future_steps. Guards degenerate inputs (fewer than 2 points or flat timestamps).
     """
-    one_hour_ago = datetime.utcnow() - timedelta(minutes=60)
-    logs = db.query(TrafficLogModel)\
-        .filter(TrafficLogModel.intersection_id == intersection_id)\
-        .filter(TrafficLogModel.timestamp >= one_hour_ago)\
-        .order_by(TrafficLogModel.timestamp.asc())\
+    n = min(len(x), len(y))
+    if n < 2:
+        baseline = _clamp(float(y[n - 1]), 0.0, max_value) if n == 1 else 0.0
+        return [baseline for _ in future_steps]
+
+    xs = [float(x[i]) for i in range(n)]
+    ys = [float(y[i]) for i in range(n)]
+
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    denom = sum((xi - mean_x) ** 2 for xi in xs)
+
+    if denom <= 1e-9 or not math.isfinite(denom):
+        baseline = _clamp(ys[-1], 0.0, max_value)
+        return [baseline for _ in future_steps]
+
+    slope = sum((xi - mean_x) * (yi - mean_y) for xi, yi in zip(xs, ys)) / denom
+    intercept = mean_y - slope * mean_x
+
+    return [_clamp(slope * float(step) + intercept, 0.0, max_value) for step in future_steps]
+
+
+def _build_simulated_baseline(intersection_id: int, now: datetime) -> List[Dict[str, Any]]:
+    """
+    Generate a deterministic simulated 60-minute baseline for demo mode when
+    insufficient real traffic logs exist in the database.
+    """
+    points: List[Dict[str, Any]] = []
+    phase_offset = (intersection_id % 6) * 0.5
+    for i in range(12):
+        mins_ago = 60 - i * 5
+        ts = now - timedelta(minutes=mins_ago)
+        wave = math.sin((i * 0.55) + phase_offset)
+        density_pct = round(_clamp(34.0 + wave * 16.0 + i * 1.1, 10.0, 85.0), 2)
+        vehicle_count = max(2, int(round(density_pct * 0.42)))
+        points.append(
+            {
+                "timestamp": ts,
+                "vehicle_count": vehicle_count,
+                "density_percentage": density_pct,
+            }
+        )
+    return points
+
+
+def generate_traffic_forecasts(db: Session, intersection_id: int) -> Dict[str, Any]:
+    """
+    Fetch the last 60 minutes of TrafficLog rows for an intersection and extrapolate
+    5-, 15-, and 30-minute forecasts via linear regression.
+
+    Never presents fabricated history as real data: explicitly labels simulated
+    baselines when SIMULATION_MODE=true, or returns insufficient_data otherwise.
+    """
+    now = _utc_now()
+    one_hour_ago = now - timedelta(minutes=60)
+    min_points = settings.MIN_FORECAST_HISTORY_POINTS
+
+    logs = (
+        db.query(TrafficLogModel)
+        .filter(TrafficLogModel.intersection_id == intersection_id)
+        .filter(TrafficLogModel.timestamp >= one_hour_ago)
+        .order_by(TrafficLogModel.timestamp.asc())
         .all()
-        
-    # Failsafe: generate synthetic/mock historical baseline points if database is empty/sparse
-    if len(logs) < 5:
-        logs = []
-        for i in range(12):
-            mins_ago = 60 - i * 5
-            timestamp = datetime.utcnow() - timedelta(minutes=mins_ago)
-            density_percentage = random.uniform(15.0, 55.0)
-            logs.append(
-                TrafficLogModel(
-                    intersection_id=intersection_id,
-                    vehicle_count=max(2, int(density_percentage * 0.4 + random.randint(-2, 2))),
-                    density=density_percentage / 100.0,
-                    density_percentage=density_percentage,
-                    congestion_level="Low" if density_percentage < 30 else "Medium",
-                    timestamp=timestamp
-                )
-            )
-            
-    # Extract values into NumPy arrays (guarding nullable density_percentage)
-    normalized_densities = [
-        float(log.density_percentage) if log.density_percentage is not None else float(log.density) * 100.0
-        for log in logs
-    ]
-    counts = np.array([log.vehicle_count for log in logs], dtype=float)
-    densities = np.array(normalized_densities, dtype=float)
-    times = np.array([log.timestamp.timestamp() for log in logs], dtype=float)
-    
-    # Convert timestamps to relative minutes from baseline start
+    )
+
+    if len(logs) < min_points:
+        if not settings.SIMULATION_MODE:
+            historical_only = [
+                {
+                    "time": _ensure_utc(log.timestamp).strftime("%H:%M:%S"),
+                    "vehicle_count": max(0, int(log.vehicle_count)),
+                    "density": round(
+                        _clamp(
+                            float(log.density_percentage)
+                            if log.density_percentage is not None
+                            else float(log.density) * 100.0,
+                            0.0,
+                            100.0,
+                        ),
+                        2,
+                    ),
+                    "type": "history",
+                }
+                for log in logs
+            ]
+            return {
+                "intersection_id": intersection_id,
+                "historical": historical_only,
+                "forecast": [],
+                "combined": historical_only,
+                "methodology": METHODOLOGY_LABEL,
+                "data_source": "insufficient_data",
+                "is_simulated": False,
+                "note": (
+                    f"At least {min_points} recent traffic logs in the last 60 minutes "
+                    f"are required to generate a forecast (found {len(logs)})."
+                ),
+            }
+
+        records = _build_simulated_baseline(intersection_id, now)
+        data_source = "simulated"
+        is_simulated = True
+        note = (
+            f"Simulated 60-minute baseline used for demo (only {len(logs)} recent log(s) "
+            f"found; minimum {min_points} required for observed forecasting)."
+        )
+    else:
+        records = [
+            {
+                "timestamp": _ensure_utc(log.timestamp),
+                "vehicle_count": max(0, int(log.vehicle_count)),
+                "density_percentage": _clamp(
+                    float(log.density_percentage)
+                    if log.density_percentage is not None
+                    else float(log.density) * 100.0,
+                    0.0,
+                    100.0,
+                ),
+            }
+            for log in logs
+        ]
+        any_simulated = any(bool(getattr(log, "is_simulated", True)) for log in logs)
+        data_source = "simulated" if any_simulated else "yolo"
+        is_simulated = any_simulated
+        note = (
+            "Linear trend extrapolation computed from recent logs "
+            f"({'includes simulated data' if any_simulated else 'YOLO-detected observations'})."
+        )
+
+    times = [r["timestamp"].timestamp() for r in records]
     start_time = times[0]
-    relative_minutes = (times - start_time) / 60.0
-    
-    # Last data timestamp index
+    relative_minutes = [(t - start_time) / 60.0 for t in times]
+    counts = [float(r["vehicle_count"]) for r in records]
+    densities = [float(r["density_percentage"]) for r in records]
+
     last_min = relative_minutes[-1]
-    
-    # Future target intervals: +5 mins, +15 mins, and +30 mins from the last log time
-    future_mins = np.array([last_min + 5, last_min + 15, last_min + 30])
-    
-    # Run linear trend predictions
+    horizons = (5, 15, 30)
+    future_mins = [last_min + h for h in horizons]
+
     predicted_counts = predict_future_linear(relative_minutes, counts, future_mins)
-    predicted_densities = predict_future_linear(relative_minutes, densities, future_mins, max_value=100.0)
-    
-    # Format historical baseline data points
-    historical_points = []
-    for log, density_val in zip(logs, normalized_densities):
-        historical_points.append({
-            "time": log.timestamp.strftime("%H:%M:%S"),
-            "vehicle_count": int(log.vehicle_count),
-            "density": round(density_val, 2),
-            "type": "history"
-        })
-        
-    # Format future predicted data points
-    future_labels = ["Next 5 Mins", "Next 15 Mins", "Next 30 Mins"]
-    future_times = [
-        (datetime.utcnow() + timedelta(minutes=5)).strftime("%H:%M:%S"),
-        (datetime.utcnow() + timedelta(minutes=15)).strftime("%H:%M:%S"),
-        (datetime.utcnow() + timedelta(minutes=30)).strftime("%H:%M:%S")
+    predicted_densities = predict_future_linear(
+        relative_minutes, densities, future_mins, max_value=100.0
+    )
+
+    historical_points = [
+        {
+            "time": r["timestamp"].strftime("%H:%M:%S"),
+            "vehicle_count": int(r["vehicle_count"]),
+            "density": round(float(r["density_percentage"]), 2),
+            "type": "history",
+        }
+        for r in records
     ]
-    
-    forecast_points = []
-    for i in range(3):
-        forecast_points.append({
-            "time": future_times[i],
-            "label": future_labels[i],
+
+    forecast_points = [
+        {
+            "time": (now + timedelta(minutes=h)).strftime("%H:%M:%S"),
+            "label": f"Next {h} Mins",
             "vehicle_count": int(round(predicted_counts[i])),
             "density": round(float(predicted_densities[i]), 2),
-            "type": "forecast"
-        })
-        
+            "type": "forecast",
+        }
+        for i, h in enumerate(horizons)
+    ]
+
     return {
         "intersection_id": intersection_id,
         "historical": historical_points,
         "forecast": forecast_points,
-        "combined": historical_points + forecast_points
+        "combined": historical_points + forecast_points,
+        "methodology": METHODOLOGY_LABEL,
+        "data_source": data_source,
+        "is_simulated": is_simulated,
+        "note": note,
     }
