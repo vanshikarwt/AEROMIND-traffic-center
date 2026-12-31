@@ -1,8 +1,17 @@
 "use client";
 
-import React, { useState } from "react";
-import { AlertTriangle, Flame, Loader2, Send, ShieldCheck } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import {
+  ArrowRight,
+  Clock,
+  Info,
+  Loader2,
+  Route,
+  ShieldCheck,
+  Siren,
+} from "lucide-react";
 import { ApiError, PreemptionStatus, api } from "@/lib/api";
+import { Badge, Button, Card } from "@/components/ui/primitives";
 
 interface EmergencyControlCenterProps {
   activePreemption: PreemptionStatus | null;
@@ -13,12 +22,12 @@ interface EmergencyControlCenterProps {
 }
 
 const INTERSECTIONS = [
-  { id: 1, name: "Intersection A (Broadway)" },
-  { id: 2, name: "Intersection B (5th Ave)" },
-  { id: 3, name: "Intersection C (FDR Drive)" },
-  { id: 4, name: "Intersection D (Madison Ave)" },
-  { id: 5, name: "Intersection E (Lexington)" },
-  { id: 6, name: "Intersection F (7th Ave)" },
+  { id: 1, name: "INT-A (Broadway & 42nd)" },
+  { id: 2, name: "INT-B (5th Ave & 34th)" },
+  { id: 3, name: "INT-C (FDR Drive & E 34th)" },
+  { id: 4, name: "INT-D (Madison Ave & 57th)" },
+  { id: 5, name: "INT-E (Lexington & 86th)" },
+  { id: 6, name: "INT-F (7th Ave & 23rd St)" },
 ];
 
 const VEHICLE_TYPES = [
@@ -28,6 +37,13 @@ const VEHICLE_TYPES = [
 ];
 
 const formatNodeCode = (id: number) => `INT-${String.fromCharCode(64 + id)}`;
+
+function getRemainingSeconds(expiresAt?: string | null): number | null {
+  if (!expiresAt) return null;
+  const expiryMs = new Date(expiresAt).getTime();
+  if (!Number.isFinite(expiryMs)) return null;
+  return Math.max(0, Math.round((expiryMs - Date.now()) / 1000));
+}
 
 export default function EmergencyControlCenter({
   activePreemption,
@@ -42,15 +58,25 @@ export default function EmergencyControlCenter({
   const [loading, setLoading] = useState<boolean>(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [remainingSecs, setRemainingSecs] = useState<number | null>(null);
 
-  const handleManualOverride = async () => {
+  useEffect(() => {
+    const updateRemaining = () =>
+      setRemainingSecs(getRemainingSeconds(activePreemption?.expires_at));
+    updateRemaining();
+    if (!activePreemption?.expires_at) return;
+    const interval = setInterval(updateRemaining, 1000);
+    return () => clearInterval(interval);
+  }, [activePreemption?.expires_at]);
+
+  const handleSimulateCorridor = async () => {
     if (!token) {
-      setErrorMsg("Sign in as a Traffic Operator or Admin to activate a simulated corridor.");
+      setErrorMsg("Sign in as a Traffic Operator or Admin to run a corridor simulation.");
       onRequireLogin?.();
       return;
     }
     if (startNode === endNode) {
-      setErrorMsg("Origin and destination intersections must be different.");
+      setErrorMsg("Start and destination intersections must be different.");
       return;
     }
 
@@ -68,10 +94,10 @@ export default function EmergencyControlCenter({
         token
       );
       if (!data.path || data.path.length === 0) {
-        throw new Error("No valid corridor route found between the selected intersections.");
+        throw new Error("No valid directed route exists between those intersections.");
       }
       setSuccessMsg(
-        `Simulated corridor active: ${data.path.map(formatNodeCode).join(" → ")} (${data.total_travel_time_seconds}s est.)`
+        `Simulated corridor activated: ${data.path.map(formatNodeCode).join(" → ")} (${data.total_travel_time_seconds}s estimated).`
       );
       onOverrideTriggered();
     } catch (err) {
@@ -80,12 +106,12 @@ export default function EmergencyControlCenter({
           setErrorMsg("Session expired or unauthorized. Please sign in again.");
           onRequireLogin?.();
         } else if (err.status === 403) {
-          setErrorMsg("Forbidden: Requires Traffic Operator or Admin privileges.");
+          setErrorMsg("Forbidden: Requires Traffic Operator or Admin role.");
         } else {
           setErrorMsg(err.message);
         }
       } else {
-        setErrorMsg("Failed to activate simulated green corridor.");
+        setErrorMsg("Unable to activate simulated corridor.");
       }
     } finally {
       setLoading(false);
@@ -98,67 +124,81 @@ export default function EmergencyControlCenter({
     : "";
 
   return (
-    <div className="relative flex flex-col gap-4 overflow-hidden rounded-xl border border-slate-800 bg-[#0b1220]/80 p-5 shadow-xl backdrop-blur-md">
-      {activePreemption && (
-        <div className="pointer-events-none absolute inset-0 rounded-xl border border-rose-500/40" />
-      )}
-
-      <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-        <h2 className="flex items-center gap-2 font-mono text-sm font-semibold uppercase tracking-wider text-slate-200">
-          <Flame
-            className={`h-4 w-4 ${activePreemption ? "text-rose-400" : "text-amber-400"}`}
-            aria-hidden="true"
-          />
-          Emergency Corridor (Sim)
-        </h2>
-        <span className="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-0.5 font-mono text-[9px] font-semibold uppercase text-amber-300">
-          Simulation
-        </span>
+    <Card className="flex flex-col gap-5 p-6">
+      {/* Header */}
+      <div className="flex items-start justify-between gap-2 border-b border-aero-border pb-4">
+        <div>
+          <h2 className="flex items-center gap-2 text-lg font-semibold text-aero-primary">
+            <Route className="h-5 w-5 text-aero-accent" aria-hidden="true" />
+            Route planner
+          </h2>
+          <p className="mt-0.5 text-xs text-aero-muted">
+            Compute shortest directed corridor and persist a simulated override.
+          </p>
+        </div>
+        <Badge tone="info">Simulation</Badge>
       </div>
 
+      {/* Active / Idle Status */}
       {activePreemption ? (
-        <div className="flex flex-col gap-3 rounded-lg border border-rose-900/50 bg-rose-950/20 p-4">
-          <div className="flex items-center gap-2 rounded border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 font-mono text-xs font-bold text-rose-300">
-            <AlertTriangle className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
-            <span>SIMULATED PREEMPTION ACTIVE</span>
+        <div className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50/60 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2 text-sm font-semibold text-amber-900">
+              <Siren className="h-4 w-4 text-amber-700" aria-hidden="true" />
+              Simulated corridor active
+            </span>
+            {remainingSecs !== null && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-0.5 font-mono text-xs font-semibold text-amber-900 shadow-sm">
+                <Clock className="h-3 w-3" aria-hidden="true" />
+                {remainingSecs > 0 ? `Expires in ${remainingSecs}s` : "Expiring..."}
+              </span>
+            )}
           </div>
 
-          <div className="grid grid-cols-2 gap-3 border-t border-rose-950/50 pt-3 font-mono text-[10px]">
-            <div className="flex flex-col gap-0.5">
-              <span className="text-[9px] uppercase text-slate-400">Vehicle</span>
-              <span className="text-xs font-bold text-white">{activePreemption.vehicle_type}</span>
+          <div className="grid grid-cols-2 gap-3 border-t border-amber-200/70 pt-3 text-xs">
+            <div>
+              <span className="block text-[10px] font-medium uppercase text-aero-muted">
+                Vehicle
+              </span>
+              <span className="font-semibold text-aero-primary">
+                {activePreemption.vehicle_type}
+              </span>
             </div>
-            <div className="flex flex-col gap-0.5">
-              <span className="text-[9px] uppercase text-slate-400">Origin Node</span>
-              <span className="truncate font-bold text-slate-200">{activeNodeName}</span>
+            <div>
+              <span className="block text-[10px] font-medium uppercase text-aero-muted">
+                Origin node
+              </span>
+              <span className="truncate font-semibold text-aero-primary">{activeNodeName}</span>
             </div>
-            <div className="flex flex-col gap-0.5">
-              <span className="text-[9px] uppercase text-slate-400">Target Lane</span>
-              <span className="font-bold text-emerald-400">{activePreemption.lane}</span>
+            <div>
+              <span className="block text-[10px] font-medium uppercase text-aero-muted">
+                Priority lane
+              </span>
+              <span className="font-semibold text-aero-accent">{activePreemption.lane}</span>
             </div>
-            <div className="flex flex-col gap-0.5">
-              <span className="text-[9px] uppercase text-slate-400">Triggered By</span>
-              <span className="truncate font-bold text-slate-200">
+            <div>
+              <span className="block text-[10px] font-medium uppercase text-aero-muted">
+                Triggered by
+              </span>
+              <span className="truncate font-semibold text-aero-primary">
                 {activePreemption.triggered_by || "Operator"}
               </span>
             </div>
           </div>
 
           {greenCorridorPath && greenCorridorPath.length > 0 && (
-            <div className="rounded-md border border-slate-800 bg-slate-950/60 p-2.5 font-mono text-[10px]">
-              <div className="mb-1 text-[9px] font-semibold uppercase text-slate-400">
-                Active Route Sequence
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 font-bold text-emerald-400">
-                {greenCorridorPath.map((id, index) => (
-                  <React.Fragment key={`${id}-${index}`}>
-                    <span className="rounded border border-emerald-500/30 bg-emerald-950/40 px-1.5 py-0.5">
+            <div className="rounded-xl bg-white p-3 shadow-sm">
+              <span className="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-aero-muted">
+                Simulated route sequence
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {greenCorridorPath.map((id, idx) => (
+                  <React.Fragment key={`${id}-${idx}`}>
+                    <span className="rounded-lg bg-aero-accent/10 px-2 py-0.5 font-mono text-xs font-semibold text-aero-accent">
                       {formatNodeCode(id)}
                     </span>
-                    {index < greenCorridorPath.length - 1 && (
-                      <span className="text-slate-500" aria-hidden="true">
-                        →
-                      </span>
+                    {idx < greenCorridorPath.length - 1 && (
+                      <ArrowRight className="h-3.5 w-3.5 text-aero-secondary" aria-hidden="true" />
                     )}
                   </React.Fragment>
                 ))}
@@ -167,31 +207,29 @@ export default function EmergencyControlCenter({
           )}
         </div>
       ) : (
-        <div className="flex flex-col items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-950/40 p-4 py-6 text-center text-slate-400">
-          <ShieldCheck className="h-8 w-8 text-emerald-500/70" aria-hidden="true" />
-          <span className="font-mono text-xs font-bold uppercase text-emerald-400">
-            No Active Override
-          </span>
-          <span className="max-w-[240px] font-mono text-[10px] leading-relaxed">
-            Database-backed corridor simulation is idle. Not connected to physical traffic hardware.
+        <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-aero-border bg-aero-bg/70 px-4 py-6 text-center">
+          <ShieldCheck className="h-7 w-7 text-aero-accent" aria-hidden="true" />
+          <span className="text-sm font-semibold text-aero-primary">No active simulation</span>
+          <span className="max-w-xs text-xs text-aero-muted">
+            Select a start and destination intersection below to simulate an emergency corridor.
           </span>
         </div>
       )}
 
-      <div className="flex flex-col gap-3">
-        <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-300">
-          Activate Simulated Corridor
-        </span>
-
-        <div className="flex flex-col gap-1">
-          <label htmlFor="corridor-vehicle" className="font-mono text-[9px] uppercase text-slate-400">
-            Emergency Vehicle Type
+      {/* Form controls */}
+      <div className="flex flex-col gap-3.5">
+        <div className="flex flex-col gap-1.5">
+          <label
+            htmlFor="sim-vehicle-type"
+            className="text-xs font-medium text-aero-text"
+          >
+            Emergency vehicle type
           </label>
           <select
-            id="corridor-vehicle"
+            id="sim-vehicle-type"
             value={vehicleType}
             onChange={(e) => setVehicleType(e.target.value)}
-            className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-rose-500 focus:outline-none"
+            className="rounded-control border border-aero-border bg-aero-surface px-3.5 py-2.5 text-sm text-aero-text focus:border-aero-accent focus:outline-none"
           >
             {VEHICLE_TYPES.map((type) => (
               <option key={type} value={type}>
@@ -201,67 +239,74 @@ export default function EmergencyControlCenter({
           </select>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
-          <div className="flex flex-col gap-1">
-            <label htmlFor="corridor-start" className="font-mono text-[9px] uppercase text-slate-400">
-              Start Node
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="sim-start-node"
+              className="text-xs font-medium text-aero-text"
+            >
+              Start intersection
             </label>
             <select
-              id="corridor-start"
+              id="sim-start-node"
               value={startNode}
               onChange={(e) => setStartNode(Number(e.target.value))}
-              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-rose-500 focus:outline-none"
+              className="rounded-control border border-aero-border bg-aero-surface px-3 py-2.5 text-sm text-aero-text focus:border-aero-accent focus:outline-none"
             >
               {INTERSECTIONS.map((node) => (
                 <option key={node.id} value={node.id}>
-                  {formatNodeCode(node.id)}
+                  {node.name}
                 </option>
               ))}
             </select>
           </div>
 
-          <div className="flex flex-col gap-1">
-            <label htmlFor="corridor-end" className="font-mono text-[9px] uppercase text-slate-400">
-              Destination Node
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="sim-end-node"
+              className="text-xs font-medium text-aero-text"
+            >
+              Destination intersection
             </label>
             <select
-              id="corridor-end"
+              id="sim-end-node"
               value={endNode}
               onChange={(e) => setEndNode(Number(e.target.value))}
-              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-rose-500 focus:outline-none"
+              className="rounded-control border border-aero-border bg-aero-surface px-3 py-2.5 text-sm text-aero-text focus:border-aero-accent focus:outline-none"
             >
               {INTERSECTIONS.map((node) => (
                 <option key={node.id} value={node.id}>
-                  {formatNodeCode(node.id)}
+                  {node.name}
                 </option>
               ))}
             </select>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleManualOverride}
+        <Button
+          variant="primary"
+          size="lg"
+          onClick={handleSimulateCorridor}
           disabled={loading}
-          className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-gradient-to-r from-rose-600 to-amber-600 py-2.5 font-mono text-xs font-bold text-white shadow-md transition-colors hover:from-rose-500 hover:to-amber-500 disabled:cursor-not-allowed disabled:opacity-60"
+          className="w-full"
         >
           {loading ? (
             <>
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-              <span>ACTIVATING...</span>
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              Running simulation...
             </>
           ) : (
             <>
-              <Send className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>ACTIVATE CORRIDOR (SIM)</span>
+              <Route className="h-4 w-4" aria-hidden="true" />
+              Simulate corridor
             </>
           )}
-        </button>
+        </Button>
 
         {successMsg && (
           <div
             role="status"
-            className="rounded border border-emerald-800/60 bg-emerald-950/30 p-2 text-center font-mono text-[10px] text-emerald-300"
+            className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800"
           >
             {successMsg}
           </div>
@@ -270,12 +315,20 @@ export default function EmergencyControlCenter({
         {errorMsg && (
           <div
             role="alert"
-            className="rounded border border-rose-800/60 bg-rose-950/30 p-2 text-center font-mono text-[10px] text-rose-300"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800"
           >
             {errorMsg}
           </div>
         )}
       </div>
-    </div>
+
+      <div className="flex items-start gap-2 rounded-xl bg-aero-bg px-3.5 py-2.5 text-xs text-aero-muted">
+        <Info className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-aero-accent" aria-hidden="true" />
+        <span>
+          Requires Traffic Operator or Admin role. Corridor preemption is strictly a database
+          simulation and does not control real traffic infrastructure.
+        </span>
+      </div>
+    </Card>
   );
 }
