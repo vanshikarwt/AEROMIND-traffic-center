@@ -35,11 +35,19 @@ backend/yolov8n.pt
 
 # Environment files
 .env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*
+!.env.example
+!.env.local.example
 *.env
+
+# Test coverage & logs
+.coverage
+htmlcov/
+*.log
+
+# Local database volumes & temp uploads
+postgres_data/
+backend/uploads/
 
 # IDE / Editor configuration
 .vscode/
