@@ -1,8 +1,18 @@
 "use client";
 
 import React, { DragEvent, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Film, Info, Loader2, Upload, X } from "lucide-react";
-import { ApiError, TrafficLog, api } from "@/lib/api";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Film,
+  Info,
+  Loader2,
+  Upload,
+  X,
+} from "lucide-react";
+import { ApiError, TrafficLog, api, getDataSourceLabel } from "@/lib/api";
+import { Badge, Button } from "@/components/ui/primitives";
 
 interface VideoUploadModalProps {
   onClose: () => void;
@@ -41,7 +51,7 @@ export default function VideoUploadModal({
   const [isDragActive, setIsDragActive] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [resultNotice, setResultNotice] = useState<string | null>(null);
+  const [result, setResult] = useState<TrafficLog | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -73,10 +83,10 @@ export default function VideoUploadModal({
 
   const validateAndSetFile = (candidate: File) => {
     setError(null);
-    setResultNotice(null);
+    setResult(null);
     const extension = candidate.name.split(".").pop()?.toLowerCase() || "";
     if (!ALLOWED_EXTENSIONS.includes(extension)) {
-      setError(`Supported formats: ${ALLOWED_EXTENSIONS.map((e) => `.${e}`).join(", ")}`);
+      setError(`Unsupported format. Please choose ${ALLOWED_EXTENSIONS.map((e) => `.${e}`).join(", ")}.`);
       setFile(null);
       return;
     }
@@ -86,7 +96,7 @@ export default function VideoUploadModal({
       return;
     }
     if (candidate.size > MAX_SIZE_MB * 1024 * 1024) {
-      setError(`File size exceeds the ${MAX_SIZE_MB}MB upload limit.`);
+      setError(`File exceeds the ${MAX_SIZE_MB}MB server upload limit.`);
       setFile(null);
       return;
     }
@@ -95,7 +105,7 @@ export default function VideoUploadModal({
 
   const handleUpload = async () => {
     if (!token) {
-      setError("Sign in as a Traffic Operator or Admin to process video feeds.");
+      setError("Sign in as a Traffic Operator or Admin to analyze video feeds.");
       onRequireLogin?.();
       return;
     }
@@ -106,28 +116,29 @@ export default function VideoUploadModal({
 
     setLoading(true);
     setError(null);
-    setResultNotice(null);
+    setResult(null);
 
     const formData = new FormData();
     formData.append("file", file);
     formData.append("lane_polygon", JSON.stringify(DEFAULT_LANE_POLYGON));
 
     try {
-      const result = await api.uploadVideo(selectedIntersectionId, formData, token);
-      onSuccess(selectedIntersectionId, result);
-      setResultNotice(
-        result.is_simulated
-          ? "Saved using simulated fallback (AI detection disabled on server)."
-          : "Saved using YOLO vehicle detection."
-      );
-      setTimeout(onClose, 900);
+      const log = await api.uploadVideo(selectedIntersectionId, formData, token);
+      setResult(log);
+      onSuccess(selectedIntersectionId, log);
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 401) {
           setError("Session expired or unauthorized. Please sign in again.");
           onRequireLogin?.();
         } else if (err.status === 403) {
-          setError("Forbidden: Requires Traffic Operator or Admin privileges.");
+          setError("Forbidden: Requires Traffic Operator or Admin role.");
+        } else if (err.status === 413) {
+          setError(`File exceeds the ${MAX_SIZE_MB}MB upload limit.`);
+        } else if (err.status === 503) {
+          setError(
+            "AI detection is unavailable on this server and simulation mode is turned off."
+          );
         } else {
           setError(err.message);
         }
@@ -141,29 +152,27 @@ export default function VideoUploadModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-md animate-fade-in"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#183447]/35 p-4 backdrop-blur-sm animate-fade-in"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="upload-modal-title"
+      aria-labelledby="upload-title"
       onClick={(e) => {
         if (e.target === e.currentTarget && !loading) onClose();
       }}
     >
-      <div className="relative flex w-full max-w-lg flex-col gap-5 overflow-hidden rounded-2xl border border-slate-800 bg-[#0b1220] p-6 shadow-[0_0_50px_rgba(0,0,0,0.85)]">
-        <div className="flex items-center justify-between border-b border-slate-800/80 pb-4">
+      <div className="flex w-full max-w-lg flex-col gap-5 rounded-panel border border-aero-border bg-aero-surface p-6 shadow-hero sm:p-7">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3 border-b border-aero-border pb-4">
           <div className="flex items-center gap-3">
-            <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 p-2">
-              <Film className="h-5 w-5 text-emerald-400" aria-hidden="true" />
-            </div>
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-aero-accent/10 text-aero-accent">
+              <Film className="h-5 w-5" aria-hidden="true" />
+            </span>
             <div>
-              <h2
-                id="upload-modal-title"
-                className="font-mono text-base font-bold uppercase tracking-tight text-white"
-              >
-                Analyze Traffic Video Feed
+              <h2 id="upload-title" className="text-lg font-semibold text-aero-primary">
+                Analyze traffic video
               </h2>
-              <p className="font-mono text-[11px] text-slate-400">
-                Single-Frame Density & Queue Estimator
+              <p className="text-xs text-aero-muted">
+                First-frame density and queue estimation
               </p>
             </div>
           </div>
@@ -171,161 +180,194 @@ export default function VideoUploadModal({
             type="button"
             onClick={onClose}
             disabled={loading}
-            aria-label="Close video upload modal"
-            className="rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-400 transition-colors hover:border-slate-700 hover:bg-slate-800 hover:text-white disabled:opacity-50"
+            aria-label="Close video analysis dialog"
+            className="rounded-xl p-1.5 text-aero-muted transition-colors hover:bg-aero-soft hover:text-aero-primary disabled:opacity-50"
           >
-            <X className="h-4 w-4" aria-hidden="true" />
+            <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="flex items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono text-[10px] leading-relaxed text-slate-300">
-          <Info className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-amber-400" aria-hidden="true" />
+        {/* Limitations notice */}
+        <div className="flex items-start gap-2.5 rounded-xl border border-aero-border bg-aero-bg px-3.5 py-2.5 text-xs leading-relaxed text-aero-muted">
+          <Info className="mt-0.5 h-4 w-4 flex-shrink-0 text-aero-accent" aria-hidden="true" />
           <span>
-            Uses YOLOv8 only when <code className="text-slate-100">ENABLE_AI_DETECTION=true</code>{" "}
-            and optional CV packages are installed. Otherwise results are explicitly tagged{" "}
-            <strong className="text-amber-300">Simulated</strong> (or rejected with HTTP 503 when
-            simulation mode is off).
+            This endpoint analyzes <strong>only the first readable frame</strong>. YOLOv8 runs
+            when <code className="rounded bg-white px-1 py-0.5 font-mono text-aero-primary">ENABLE_AI_DETECTION=true</code>{" "}
+            and optional CV libraries are installed; otherwise results are explicitly labeled{" "}
+            <strong>Simulated</strong> (or return HTTP 503 if simulation is disabled).
           </span>
         </div>
 
+        {/* Processing state */}
         {loading ? (
-          <div className="flex flex-col items-center justify-center gap-4 py-12 font-mono">
-            <Loader2 className="h-12 w-12 animate-spin text-emerald-400" aria-hidden="true" />
-            <div className="flex flex-col gap-1 text-center">
-              <span className="text-sm font-bold tracking-wider text-white">
-                Uploading & Processing...
+          <div className="flex flex-col items-center justify-center gap-3 py-10 text-center">
+            <Loader2 className="h-10 w-10 animate-spin text-aero-accent" aria-hidden="true" />
+            <span className="text-sm font-semibold text-aero-primary">
+              Uploading & analyzing video...
+            </span>
+            <span className="text-xs text-aero-muted">
+              Validating file and computing lane density metrics
+            </span>
+          </div>
+        ) : result ? (
+          /* Results summary */
+          <div className="flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3">
+              <span className="inline-flex items-center gap-2 text-sm font-semibold text-emerald-900">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                Analysis complete
               </span>
-              <span className="text-[10px] text-slate-400">
-                Validating file, computing polygon density & queue metrics
-              </span>
+              <Badge tone={result.is_simulated ? "info" : "accent"}>
+                {getDataSourceLabel(result.data_source, result.is_simulated)}
+              </Badge>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3 rounded-2xl bg-aero-bg p-4 text-center">
+              <div>
+                <span className="block text-[10px] font-medium uppercase text-aero-muted">
+                  Vehicles
+                </span>
+                <span className="mt-1 block text-2xl font-bold text-aero-primary">
+                  {result.vehicle_count}
+                </span>
+              </div>
+              <div>
+                <span className="block text-[10px] font-medium uppercase text-aero-muted">
+                  Density
+                </span>
+                <span className="mt-1 block text-2xl font-bold text-aero-primary">
+                  {result.density_percentage !== null
+                    ? `${Math.round(result.density_percentage)}%`
+                    : `${Math.round(result.density * 100)}%`}
+                </span>
+              </div>
+              <div>
+                <span className="block text-[10px] font-medium uppercase text-aero-muted">
+                  Level
+                </span>
+                <span className="mt-1 block text-base font-bold text-aero-accent">
+                  {result.congestion_level}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2.5">
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setResult(null);
+                  setFile(null);
+                }}
+              >
+                Analyze another
+              </Button>
+              <Button variant="primary" onClick={onClose}>
+                Done
+              </Button>
             </div>
           </div>
         ) : (
-          <>
-            <div className="flex flex-col gap-4 font-mono text-xs">
-              <div className="flex flex-col gap-1.5">
-                <label
-                  htmlFor="upload-intersection"
-                  className="font-semibold uppercase tracking-wider text-slate-300"
-                >
-                  Target Intersection
-                </label>
-                <select
-                  id="upload-intersection"
-                  value={selectedIntersectionId}
-                  onChange={(e) => setSelectedIntersectionId(Number(e.target.value))}
-                  className="cursor-pointer rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2.5 font-sans text-sm text-slate-200 focus:border-emerald-500 focus:outline-none"
-                >
-                  {INTERSECTIONS.map((node) => (
-                    <option key={node.id} value={node.id}>
-                      {node.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <span className="font-semibold uppercase tracking-wider text-slate-300">
-                  Video File
-                </span>
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onDragEnter={handleDrag}
-                  onDragOver={handleDrag}
-                  onDragLeave={handleDrag}
-                  onDrop={handleDrop}
-                  onClick={() => fileInputRef.current?.click()}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      fileInputRef.current?.click();
-                    }
-                  }}
-                  className={`flex cursor-pointer flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed p-7 text-center transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
-                    isDragActive
-                      ? "border-emerald-500 bg-emerald-500/10"
-                      : file
-                      ? "border-emerald-500/40 bg-slate-950/60"
-                      : "border-slate-800 bg-slate-950/40 hover:border-slate-700"
-                  }`}
-                >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".mp4,.avi,.mov,.mkv"
-                    onChange={(e) => {
-                      if (e.target.files?.[0]) validateAndSetFile(e.target.files[0]);
-                    }}
-                    className="hidden"
-                  />
-
-                  {file ? (
-                    <>
-                      <div className="rounded-full border border-emerald-500/30 bg-emerald-500/10 p-2.5">
-                        <Check className="h-5 w-5 text-emerald-400" aria-hidden="true" />
-                      </div>
-                      <span className="max-w-sm truncate text-xs font-semibold text-slate-100">
-                        {file.name}
-                      </span>
-                      <span className="text-[10px] text-slate-400">
-                        {(file.size / (1024 * 1024)).toFixed(2)} MB {"//"} Click to replace
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <div className="rounded-full border border-slate-800 bg-slate-900 p-2.5">
-                        <Upload className="h-5 w-5 text-slate-400" aria-hidden="true" />
-                      </div>
-                      <span className="font-semibold text-slate-200">
-                        Drag and drop or click to browse
-                      </span>
-                      <span className="text-[10px] uppercase text-slate-400">
-                        .mp4, .avi, .mov, .mkv {"//"} Max {MAX_SIZE_MB}MB
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
+          /* Upload form */
+          <div className="flex flex-col gap-4">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="upload-node-select" className="text-xs font-medium text-aero-text">
+                Target intersection
+              </label>
+              <select
+                id="upload-node-select"
+                value={selectedIntersectionId}
+                onChange={(e) => setSelectedIntersectionId(Number(e.target.value))}
+                className="rounded-control border border-aero-border bg-aero-bg px-3.5 py-2.5 text-sm text-aero-text focus:border-aero-accent focus:bg-aero-surface focus:outline-none"
+              >
+                {INTERSECTIONS.map((node) => (
+                  <option key={node.id} value={node.id}>
+                    {node.name}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            {resultNotice && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-aero-text">Video file</span>
               <div
-                role="status"
-                className="rounded-lg border border-emerald-800/60 bg-emerald-950/30 p-3 font-mono text-[11px] text-emerald-300"
+                role="button"
+                tabIndex={0}
+                onDragEnter={handleDrag}
+                onDragOver={handleDrag}
+                onDragLeave={handleDrag}
+                onDrop={handleDrop}
+                onClick={() => fileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                className={`flex cursor-pointer flex-col items-center justify-center gap-2.5 rounded-card border-2 border-dashed p-7 text-center transition-colors focus-visible:outline-aero-accent ${
+                  isDragActive
+                    ? "border-aero-accent bg-aero-accent/5"
+                    : file
+                    ? "border-aero-accent/50 bg-aero-soft/40"
+                    : "border-aero-border bg-aero-bg/70 hover:border-aero-secondary"
+                }`}
               >
-                {resultNotice}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".mp4,.avi,.mov,.mkv"
+                  onChange={(e) => {
+                    if (e.target.files?.[0]) validateAndSetFile(e.target.files[0]);
+                  }}
+                  className="hidden"
+                />
+
+                {file ? (
+                  <>
+                    <span className="flex h-10 w-10 items-center justify-center rounded-full bg-aero-accent/15 text-aero-accent">
+                      <Check className="h-5 w-5" aria-hidden="true" />
+                    </span>
+                    <span className="max-w-sm truncate text-sm font-semibold text-aero-primary">
+                      {file.name}
+                    </span>
+                    <span className="text-xs text-aero-muted">
+                      {(file.size / (1024 * 1024)).toFixed(2)} MB · Click to replace
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-aero-secondary shadow-sm">
+                      <Upload className="h-5 w-5" aria-hidden="true" />
+                    </span>
+                    <span className="text-sm font-semibold text-aero-primary">
+                      Drag and drop or click to select
+                    </span>
+                    <span className="text-xs text-aero-muted">
+                      .mp4, .avi, .mov, .mkv · Max {MAX_SIZE_MB}MB
+                    </span>
+                  </>
+                )}
               </div>
-            )}
+            </div>
 
             {error && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-lg border border-rose-900/50 bg-rose-950/30 p-3 font-mono text-[11px] text-rose-300"
+                className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700"
               >
                 <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" aria-hidden="true" />
                 <span>{error}</span>
               </div>
             )}
 
-            <div className="flex justify-end gap-3 font-mono text-xs">
-              <button
-                type="button"
-                onClick={onClose}
-                className="rounded-lg border border-slate-800 bg-slate-900 px-4 py-2.5 text-slate-300 transition-colors hover:border-slate-700 hover:bg-slate-800"
-              >
+            <div className="flex justify-end gap-2.5 pt-1">
+              <Button variant="secondary" onClick={onClose}>
                 Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleUpload}
-                disabled={!file}
-                className="rounded-lg border border-emerald-500/30 bg-emerald-600 px-5 py-2.5 font-bold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:border-slate-800 disabled:bg-slate-900 disabled:text-slate-500"
-              >
-                Analyze Video
-              </button>
+              </Button>
+              <Button variant="primary" onClick={handleUpload} disabled={!file}>
+                Analyze video
+              </Button>
             </div>
-          </>
+          </div>
         )}
       </div>
     </div>
