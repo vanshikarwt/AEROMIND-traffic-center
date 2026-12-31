@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import EmergencyControlCenter from "@/components/EmergencyControlCenter";
 import IntersectionCard from "@/components/IntersectionCard";
+import IntersectionDetailView from "@/components/IntersectionDetailView";
 import LoginModal from "@/components/LoginModal";
 import Navbar, { NavSection } from "@/components/Navbar";
 import NetworkTopologyMap from "@/components/NetworkTopologyMap";
@@ -45,6 +46,7 @@ const AIPredictionDashboard = dynamic(
 export default function HomePage() {
   const [activeSection, setActiveSection] = useState<NavSection>("overview");
   const [selectedIntersectionId, setSelectedIntersectionId] = useState<number | null>(1);
+  const [detailIntersectionId, setDetailIntersectionId] = useState<number | null>(null);
   const overviewRef = useRef<HTMLElement>(null);
 
   // Health
@@ -151,6 +153,7 @@ export default function HomePage() {
 
   const handleViewDetails = (intersectionId: number) => {
     setSelectedIntersectionId(intersectionId);
+    setDetailIntersectionId(intersectionId);
     setActiveSection("intersections");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
@@ -172,6 +175,7 @@ export default function HomePage() {
         activeSection={activeSection}
         onSelectSection={(section) => {
           setActiveSection(section);
+          setDetailIntersectionId(null);
           window.scrollTo({ top: 0, behavior: "smooth" });
         }}
         currentUser={currentUser}
@@ -448,43 +452,65 @@ export default function HomePage() {
           </>
         )}
 
-        {/* INTERSECTIONS SECTION (Detail placeholder ready for Phase 5 dedicated view) */}
+        {/* INTERSECTIONS SECTION (Grid + Detail View) */}
         {activeSection === "intersections" && (
           <section className="flex flex-col gap-6">
-            <div className="flex flex-wrap items-end justify-between gap-3">
-              <div>
-                <h1 className="text-3xl font-bold tracking-tight text-aero-primary">
-                  Intersections
-                </h1>
-                <p className="mt-1 text-sm text-aero-muted">
-                  Browse every registered intersection and inspect its latest telemetry snapshot.
-                </p>
-              </div>
-              <Button variant="secondary" size="sm" onClick={() => setActiveSection("overview")}>
-                Back to overview
-              </Button>
-            </div>
-
-            {error ? (
-              <ErrorState message={error} onRetry={() => fetchDashboardData(true)} />
-            ) : nodes.length === 0 ? (
-              <EmptyState
-                icon={<MapPin className="h-5 w-5" aria-hidden="true" />}
-                title="No intersections found"
-                description="Start the backend API to load registered intersections."
+            {detailIntersectionId !== null ? (
+              <IntersectionDetailView
+                intersectionId={detailIntersectionId}
+                node={nodes.find((n) => n.intersection_id === detailIntersectionId)}
+                details={getDetails(detailIntersectionId)}
+                onBack={() => {
+                  setDetailIntersectionId(null);
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onOpenSignals={() => {
+                  setActiveSection("signals");
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
               />
             ) : (
-              <div className="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
-                {nodes.map((node) => (
-                  <IntersectionCard
-                    key={node.intersection_id}
-                    node={node}
-                    details={getDetails(node.intersection_id)}
-                    isSelected={selectedIntersectionId === node.intersection_id}
-                    onViewDetails={(id) => setSelectedIntersectionId(id)}
+              <>
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <h1 className="text-3xl font-bold tracking-tight text-aero-primary">
+                      Intersections
+                    </h1>
+                    <p className="mt-1 text-sm text-aero-muted">
+                      Browse every registered intersection and inspect its latest telemetry snapshot.
+                    </p>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setActiveSection("overview")}
+                  >
+                    Back to overview
+                  </Button>
+                </div>
+
+                {error ? (
+                  <ErrorState message={error} onRetry={() => fetchDashboardData(true)} />
+                ) : nodes.length === 0 ? (
+                  <EmptyState
+                    icon={<MapPin className="h-5 w-5" aria-hidden="true" />}
+                    title="No intersections found"
+                    description="Start the backend API to load registered intersections."
                   />
-                ))}
-              </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
+                    {nodes.map((node) => (
+                      <IntersectionCard
+                        key={node.intersection_id}
+                        node={node}
+                        details={getDetails(node.intersection_id)}
+                        isSelected={selectedIntersectionId === node.intersection_id}
+                        onViewDetails={handleViewDetails}
+                      />
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </section>
         )}
