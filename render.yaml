@@ -1,0 +1,37 @@
+# Render Blueprint for AeroMind Traffic Center — FastAPI Backend
+# Uses Render Free Web Service plan; heavy AI/CV dependencies remain disabled.
+# Note: DATABASE_URL, CORS_ALLOWED_ORIGINS, and AUTH_USERS_JSON are marked
+# `sync: false` so you supply them privately in the Render dashboard.
+# For persistent free PostgreSQL (>30 days), Neon or Supabase can provide DATABASE_URL.
+
+services:
+  - type: web
+    name: aeromind-traffic-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/v1/health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.10.12"
+      - key: ENVIRONMENT
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: SIMULATION_MODE
+        value: "true"
+      - key: ENABLE_AI_DETECTION
+        value: "false"
+      - key: MAX_UPLOAD_SIZE_MB
+        value: "50"
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: AUTH_USERS_JSON
+        sync: false
