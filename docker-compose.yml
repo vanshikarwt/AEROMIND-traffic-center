@@ -1,18 +1,18 @@
 services:
   db:
     image: postgres:15-alpine
-    container_name: traffic_db_container
-    restart: always
+    container_name: aeromind_db
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: traffic_user
-      POSTGRES_PASSWORD: traffic_password
-      POSTGRES_DB: traffic_db
+      POSTGRES_USER: ${POSTGRES_USER:-aeromind}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aeromind_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-aeromind_db}
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U traffic_user -d traffic_db"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aeromind} -d ${POSTGRES_DB:-aeromind_db}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -21,26 +21,41 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: traffic_backend_container
-    restart: always
+    container_name: aeromind_backend
+    restart: unless-stopped
     ports:
       - "8000:8000"
     environment:
-      - DATABASE_URL=postgresql://traffic_user:traffic_password@db:5432/traffic_db
+      DATABASE_URL: postgresql://${POSTGRES_USER:-aeromind}:${POSTGRES_PASSWORD:-aeromind_local_dev}@db:5432/${POSTGRES_DB:-aeromind_db}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      SIMULATION_MODE: ${SIMULATION_MODE:-true}
+      ENABLE_AI_DETECTION: ${ENABLE_AI_DETECTION:-false}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      AUTH_USERS_JSON: ${AUTH_USERS_JSON:-}
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
-    container_name: traffic_frontend_container
-    restart: always
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    container_name: aeromind_frontend
+    restart: unless-stopped
     ports:
       - "3000:3000"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   postgres_data:
